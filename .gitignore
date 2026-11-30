@@ -1,0 +1,10 @@
+__pycache__/
+.venv/
+.env
+/state/
+/exports/
+/input/*
+!/input/demo.json
+
+.coverage
+/output/
