@@ -1,5 +1,6 @@
 """Versioned MCP workflow for a small-molecule dossier."""
 import base64
+import binascii
 import hashlib
 import io
 import json
@@ -22,11 +23,12 @@ from src.markush import MarkushBuilder, number_compounds
 
 from .activity import ActivityRule
 from .core import Workspace
-from .package_schema import SOURCE_TYPES, Assay, Filing, Package, checklist, workflow_plan
+from .package_schema import SOURCE_TYPES, Assay, Filing, Package, checklist, source_name, workflow_plan
 
 MAX_FILE = 10 * 1024 * 1024
 MAX_PACKAGE = 50 * 1024 * 1024
 MAX_RECORDS = 3000
+MAX_ATTACHMENTS = 100
 PROJECT = re.compile(r"[\w -]{1,64}")
 SYNTHESIS_NAME = re.compile(r"synth|exampl|chemistry|синтез|синтетик|пример|химик", re.I)
 PROTOCOL_NAME = re.compile(r"protocol|assay|method|методик|протокол|биолог", re.I)
@@ -62,6 +64,7 @@ class PatentPackages:
     def __init__(self, workspace: Workspace):
         self.workspace = workspace
         self.artifacts = workspace.database.parent / "patent_assets"
+        self.attachments = workspace.database.parent / "attachments"
         with workspace.connect() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS patent_packages (
@@ -97,13 +100,80 @@ class PatentPackages:
             raise ValueError("Выберите обычную папку проекта во входных материалах.")
         return path
 
-    def inventory(self, folder: Path) -> list[dict]:
-        if not folder.is_dir():
-            return []
-        return [dict(name=path.name, kind=SOURCE_TYPES[path.suffix.lower()])
-                for path in sorted(folder.iterdir(), key=lambda item: item.name.casefold())
-                if not path.name.startswith((".", "~$")) and path.suffix.lower() in SOURCE_TYPES
-                and not path.is_symlink() and path.is_file()]
+    def files(self, folder: Path) -> dict[str, tuple[Path, str]]:
+        found = {}
+        for directory, origin in ((folder, "project_folder"), (self.attachments / folder.name, "attachment")):
+            if not directory.is_dir() or directory.is_symlink():
+                continue
+            for path in directory.iterdir():
+                if (source_name(path.name) and path.suffix.lower() in SOURCE_TYPES
+                        and not path.is_symlink() and path.is_file()):
+                    found[path.name] = (path, origin)
+        return found
+
+    def attach_encoded(self, project: str, entries: list[tuple[str, str]]) -> dict:
+        files = []
+        total = 0
+        for name, encoded in entries:
+            if len(encoded) > ((MAX_FILE + 2) // 3) * 4:
+                raise ValueError(f"Файл «{name}» превышает 10 МиБ.")
+            try:
+                data = base64.b64decode(encoded, validate=True)
+            except (ValueError, binascii.Error) as error:
+                raise ValueError(f"Не удалось передать оригинал файла «{name}». Прикрепите его ещё раз.") from error
+            total += len(data)
+            if total > MAX_PACKAGE:
+                raise ValueError("Общий размер вложений превышает 50 МиБ.")
+            files.append((name, data))
+        return self.attach(project, files)
+
+    def attach(self, project: str, files: list[tuple[str, bytes]]) -> dict:
+        folder = self.folder(project)
+        if not 1 <= len(files) <= 20:
+            raise ValueError("Прикрепите от 1 до 20 файлов за один раз.")
+        for name, data in files:
+            if not source_name(name) or Path(name).suffix.lower() not in SOURCE_TYPES:
+                raise ValueError(f"Формат или имя файла «{name}» не поддерживается.")
+            if not data or len(data) > MAX_FILE:
+                raise ValueError(f"Файл «{name}» пуст или превышает 10 МиБ.")
+
+        directory = self.attachments / project
+        if self.attachments.is_symlink() or directory.is_symlink():
+            raise ValueError("Хранилище вложений проекта недоступно.")
+        received = []
+        with self.workspace.connect() as db:
+            db.execute("BEGIN IMMEDIATE")  # Serialize naming and quota checks across writers.
+            existing = self.files(folder)
+            current = [path for path, origin in existing.values() if origin == "attachment"]
+            pending: dict[str, bytes] = {}
+            for name, data in files:
+                stem, suffix = Path(name).stem, Path(name).suffix
+                candidate = name
+                index = 2
+                checksum = hashlib.sha256(data).hexdigest()
+                while candidate in existing or candidate in pending:
+                    if candidate in pending:
+                        identical = pending[candidate] == data
+                    else:
+                        path, origin = existing[candidate]
+                        identical = (origin == "attachment" and path.stat().st_size == len(data)
+                                     and hashlib.sha256(bounded_read(path)).hexdigest() == checksum)
+                    if identical:
+                        break
+                    marker = f" ({index}){suffix}"
+                    limit = 200 - len(marker.encode())
+                    candidate = stem.encode()[:limit].decode(errors="ignore") + marker
+                    index += 1
+                else:
+                    pending[candidate] = data
+                received.append(dict(name=candidate, original_name=name, size=len(data), sha256=checksum))
+            if (len(current) + len(pending) > MAX_ATTACHMENTS or
+                    sum(path.stat().st_size for path in current) + sum(map(len, pending.values())) > MAX_PACKAGE):
+                raise ValueError("В проекте можно хранить до 100 вложений общим размером 50 МиБ.")
+            for name, data in pending.items():
+                with self.workspace.temporary_file(directory / name, mode=0o600) as temporary:
+                    temporary.write_bytes(data)
+        return {**self.start(project), "received_files": received, "message": f"Файлов принято: {len(received)}."}
 
     def settings(self, db, project: str) -> dict:
         row = db.execute("SELECT settings FROM patent_setup WHERE project=?", (project,)).fetchone()
@@ -144,7 +214,9 @@ class PatentPackages:
 
     def inputs(self, project: str):
         folder = self.folder(project)
-        inventory = self.inventory(folder)
+        available = self.files(folder)
+        inventory = [dict(name=name, kind=SOURCE_TYPES[path.suffix.lower()], origin=origin)
+                     for name, (path, origin) in sorted(available.items(), key=lambda item: item[0].casefold())]
         with self.workspace.connect() as db:
             settings = self.settings(db, project)
         detected = {}
@@ -157,22 +229,24 @@ class PatentPackages:
         if len(synthesis) == 1:
             detected["synthesis"] = synthesis
         package = Package.model_validate({**detected, **settings})
-        missing, sources = checklist(package, folder, folder)
+        missing, sources = checklist(package, {name: item[0] for name, item in available.items()})
         return package, folder, missing, sources, inventory, detected
 
     def start(self, project: str | None) -> dict:
         if project is None:
             root = self.workspace.input_dir
-            projects = [path.name for path in sorted(root.iterdir()) if PROJECT.fullmatch(path.name)
-                        and path.name.strip() == path.name and not path.is_symlink() and self.inventory(path)] if root.is_dir() else []
-            missing, _ = checklist(Package(), root, root)
+            names = {path.name for directory in (root, self.attachments) if directory.is_dir()
+                     for path in directory.iterdir() if path.is_dir() and not path.is_symlink()}
+            projects = [name for name in sorted(names) if PROJECT.fullmatch(name) and name.strip() == name
+                        and not (root / name).is_symlink() and self.files(root / name)]
+            missing, _ = checklist(Package(), {})
             return {"ok": True, "projects": projects, "ready_to_import": False, "missing_documents": missing,
-                    "next_tool": "start_patent", "message": "Выберите папку проекта или добавьте папку с исходниками.",
+                    "next_tool": "start_patent", "message": "Назовите проект и прикрепите исходники или выберите существующий проект.",
                     **workflow_plan()}
         package, _, missing, _, inventory, detected = self.inputs(project)
         ready = not any(item["stage"] == "draft" for item in missing)
         missing_codes = {item["code"] for item in missing if item["stage"] == "draft"}
-        next_tool = ("import_patent_sources" if ready else
+        next_tool = ("import_patent_sources" if ready else "attach_patent_files" if not inventory else
                      "set_patent_sources" if {"structures", "measurements", "synthesis"} & missing_codes else
                      "inspect_patent_measurements" if not package.assays else
                      "set_patent_assay" if any(code.startswith("protocol:") for code in missing_codes) else
@@ -181,13 +255,16 @@ class PatentPackages:
                 "selected_sources": {key: getattr(package, key) for key in ("structures", "measurements", "synthesis")},
                 "assays": {key: item.model_dump() for key, item in package.assays.items()},
                 "missing_documents": missing, "ready_to_import": ready,
-                "next_tool": next_tool, **workflow_plan()}
+                "next_tool": next_tool, **({} if inventory else {
+                    "message": "Прикрепите структуры, таблицы измерений и лабораторные документы. Можно начать с тех файлов, которые уже есть."}),
+                **workflow_plan()}
 
     def inspect(self, project: str, file: str):
         folder = self.folder(project)
-        if not any(item["name"] == file and item["kind"] == "measurements" for item in self.inventory(folder)):
+        item = self.files(folder).get(file)
+        if item is None or SOURCE_TYPES[item[0].suffix.lower()] != "measurements":
             raise ValueError("Выберите таблицу из списка файлов проекта.")
-        path = folder / file
+        path = item[0]
         if path.stat().st_size > MAX_FILE:
             raise ValueError("Размер таблицы превышает 10 МиБ.")
         try:
@@ -519,7 +596,7 @@ class PatentPackages:
         package = Package.model_validate(snapshot["package"])
         root = self.workspace.input_dir
         base = root / snapshot["source_folder"] if "source_folder" in snapshot else (root / snapshot["manifest"]).parent
-        missing, _ = checklist(package, base, base)
+        missing, _ = checklist(package, {name: item[0] for name, item in self.files(base).items()})
         return [entry for entry in missing if entry["stage"] == "filing"]
 
     def export(self, project, version, draft):

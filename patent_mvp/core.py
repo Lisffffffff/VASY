@@ -20,13 +20,13 @@ class Workspace:
             yield db
 
     @contextmanager
-    def temporary_file(self, target: Path):
+    def temporary_file(self, target: Path, *, mode: int = 0o644):
         target.parent.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(dir=target.parent, suffix=target.suffix, delete=False) as temporary:
             path = Path(temporary.name)
         try:
             yield path
-            path.chmod(0o644)
+            path.chmod(mode)
             path.replace(target)
         finally:
             path.unlink(missing_ok=True)

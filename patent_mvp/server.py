@@ -5,11 +5,14 @@ from typing import Any, Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import Field
+from starlette.requests import Request
 
 from .core import Workspace
 from .activity import ActivityRule
-from .package_schema import Filing, workflow_plan
-from .package_workflow import PatentPackages
+from .package_schema import Filing, StrictModel, workflow_plan
+from .package_workflow import MAX_FILE, PatentPackages
+from .upload import UploadPage
 
 workspace = Workspace(
     Path(os.getenv("PATENT_INPUT", "input")),
@@ -17,9 +20,15 @@ workspace = Workspace(
     Path(os.getenv("PATENT_EXPORT", "exports")),
 )
 packages = PatentPackages(workspace)
+upload_page = UploadPage(packages)
 server = FastMCP(
     "Патентные черновики",
     instructions=("Начните с start_patent. Покажите нумерованный план и список недостающих материалов. "
+                  "Предложите прикрепить исходники прямо в чат. Если клиент предоставляет оригиналы вложений, "
+                  "передайте их через attach_patent_files. Не просите пользователя вводить Base64 и не "
+                  "восстанавливайте файлы из пересказа, OCR или названий. Если клиент не отдаёт оригиналы или "
+                  "превышен лимит вызова, дайте ссылку из get_patent_upload_link. После сообщения об окончании "
+                  "загрузки обновите start_patent и покажите список принятых файлов. "
                   "Общайтесь как с химиком или биологом: спросите название проекта, какие файлы использовать, "
                   "какой столбец содержит результат, в каких он единицах и где методика. "
                   "Если файлов несколько, попросите уточнить назначение. Сами вызовите нужные инструменты "
@@ -36,6 +45,17 @@ server = FastMCP(
 )
 
 
+@server.custom_route("/upload", methods=["GET", "POST"], include_in_schema=False)
+async def upload(request: Request):
+    return await upload_page(request)
+
+
+class ChatAttachment(StrictModel):
+    filename: str = Field(min_length=1, max_length=200, description="Исходное имя вложения с расширением")
+    content_base64: str = Field(min_length=1, max_length=((MAX_FILE + 2) // 3) * 4,
+                               description="Оригинальные байты файла в Base64 без префикса data:; для клиента, не для пользователя")
+
+
 def respond(fn, *args):
     try:
         return {**workflow_plan(), **fn(*args)}
@@ -47,6 +67,18 @@ def respond(fn, *args):
 def start_patent(project: str | None = None) -> dict[str, Any]:
     """Показать нумерованный план, доступные проекты или файлы выбранного проекта и недостающие материалы."""
     return respond(packages.start, project)
+
+
+@server.tool()
+def attach_patent_files(project: str, files: list[ChatAttachment] = Field(min_length=1, max_length=20)) -> dict[str, Any]:
+    """Передать оригинальные файлы, прикреплённые к чату. Если клиент не передаёт байты, вызовите get_patent_upload_link."""
+    return respond(packages.attach_encoded, project, [(item.filename, item.content_base64) for item in files])
+
+
+@server.tool()
+def get_patent_upload_link(project: str) -> dict[str, Any]:
+    """Дать ссылку на форму загрузки материалов, если MCP-клиент не может передать оригиналы вложений."""
+    return respond(upload_page.link, project)
 
 
 @server.tool()

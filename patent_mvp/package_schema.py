@@ -51,7 +51,13 @@ class Package(StrictModel):
     filing: Filing = Field(default_factory=Filing)
 
 
-def checklist(package: Package, base: Path, root: Path) -> tuple[list[dict], dict[str, Path]]:
+def source_name(name: str) -> bool:
+    return (0 < len(name.encode("utf-8", errors="replace")) <= 200 and name == name.strip()
+            and not name.startswith((".", "~$")) and not any(char in name for char in '/\\:')
+            and all(ord(char) >= 32 and ord(char) != 127 and not 0xD800 <= ord(char) <= 0xDFFF for char in name))
+
+
+def checklist(package: Package, available: dict[str, Path]) -> tuple[list[dict], dict[str, Path]]:
     documents: list[dict] = []
     sources: dict[str, Path] = {}
 
@@ -62,12 +68,12 @@ def checklist(package: Package, base: Path, root: Path) -> tuple[list[dict], dic
         if not names:
             missing(code, label, stage=stage)
         for name in dict.fromkeys(names):
-            path = (base / name).resolve()
-            if not name or Path(name).name != name or path.parent != root or (base / name).is_symlink():
+            path = available.get(name)
+            if not source_name(name):
                 missing(code, label, stage=stage, path=name, status="invalid_path")
-            elif path.suffix.lower() not in extensions:
+            elif Path(name).suffix.lower() not in extensions:
                 missing(code, label, stage=stage, path=name, status="invalid_format")
-            elif not path.is_file() or not path.stat().st_size:
+            elif path is None or not path.is_file() or not path.stat().st_size:
                 missing(code, label, stage=stage, path=name)
             elif stage == "draft":
                 sources[name] = path
@@ -123,8 +129,8 @@ def checklist(package: Package, base: Path, root: Path) -> tuple[list[dict], dic
 
 STEPS = (
     ("start_patent", "Получить план и список недостающих материалов."),
-    ("set_patent_details, set_patent_sources, set_patent_assay, import_patent_sources",
-     "Добавить файлы, уточнить назначение таблиц и методик, затем импортировать исходники."),
+    ("attach_patent_files, set_patent_details, set_patent_sources, set_patent_assay, import_patent_sources",
+     "Прикрепить исходники, уточнить назначение таблиц и методик, затем импортировать материалы."),
     ("review_patent_records, resolve_patent_record", "Проверить спорные связи и подтвердить их или исключить запись с причиной."),
     ("compare_markush_variants, select_markush_variant", "Сравнить охват вариантов и подтвердить объём притязаний."),
     ("set_activity_rules", "При необходимости задать категории по анализам; исходные результаты сохраняются."),

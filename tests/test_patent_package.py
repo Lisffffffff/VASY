@@ -1,3 +1,4 @@
+import base64
 import json
 import unittest
 from pathlib import Path
@@ -7,11 +8,15 @@ from zipfile import ZipFile
 from docx import Document
 from PIL import Image
 from rdkit import Chem
+from starlette.applications import Starlette
+from starlette.routing import Route
+from starlette.testclient import TestClient
 
 from patent_mvp.activity import ActivityRule
 from patent_mvp.core import Workspace
 from patent_mvp.package_workflow import PatentPackages
 from patent_mvp.package_schema import Filing
+from patent_mvp.upload import UploadPage
 
 
 class PatentPackageTests(unittest.TestCase):
@@ -82,6 +87,52 @@ class PatentPackageTests(unittest.TestCase):
         self.assertTrue(self.open_app().start(self.project)["ready_to_import"])
         self.app.setup(self.project, {"measurements": ["../other/results.csv"]})
         self.assertFalse(self.app.start(self.project)["ready_to_import"])
+
+    def test_attachment_only_project_imports_original_files_and_embeds_sources(self):
+        project = "Новая серия"
+        entries = [(path.name, base64.b64encode(path.read_bytes()).decode()) for path in self.demo.iterdir()]
+        uploaded = self.app.attach_encoded(project, entries)
+        self.assertEqual(len(uploaded["received_files"]), 4)
+        self.assertEqual({item["origin"] for item in uploaded["files"]}, {"attachment"})
+        self.assertFalse((self.input / project).exists())
+        app = self.open_app()
+        self.assertIn(project, app.start(None)["projects"])
+        self.assertIn("<10.00", app.inspect(project, "results.csv")["sheets"][0]["columns"][0]["examples"])
+        app.setup(project, dict(title="Reference compounds", applicants=["Example Ltd"], inventors=["Alex Example"],
+                                technical_field="Chemical reference compounds.", background="Reference records.",
+                                industrial_applicability="Illustrates analytical documentation."))
+        app.set_assay(project, "reading", "Reference reading", "nM", "protocol.txt", False)
+        imported = app.import_package(project)
+        self.assertTrue(imported["ok"], imported)
+        key = (project, imported["version"])
+        app.resolve(*key, "R4", None, "No confirmed structure")
+        app.select(*key, "Exact", "Observed structures")
+        draft = app.build(*key)["draft"]
+        exported = app.export(*key, draft)
+        self.assertTrue(exported["ok"], exported)
+        again = app.attach_encoded(project, entries)
+        self.assertEqual(again["received_files"], uploaded["received_files"])
+        self.assertEqual(app.import_package(project)["version"], imported["version"])
+
+    def test_browser_handoff_uses_same_inventory_and_preserves_existing_names(self):
+        upload = UploadPage(self.app)
+
+        async def route(request):
+            return await upload(request)
+
+        with TestClient(Starlette(routes=[Route("/upload", route, methods=["GET", "POST"])])) as client:
+            link = upload.link(self.project)["upload_url"]
+            self.assertEqual(client.get(link).status_code, 200)
+            submitted = client.post(link, files={"files": ("results.csv", b"id,reading\nC1,9\n")})
+            self.assertEqual(submitted.status_code, 200, submitted.text)
+            self.assertIn("results (2).csv", submitted.text)
+            self.assertEqual(client.post(link + "bad", files={"files": ("other.csv", b"data")}).status_code, 403)
+        discovered = {item["name"]: item["origin"] for item in self.app.start(self.project)["files"]}
+        self.assertEqual(discovered["results.csv"], "project_folder")
+        self.assertEqual(discovered["results (2).csv"], "attachment")
+        self.assertNotIn("other.csv", discovered)
+        with self.assertRaises(ValueError):
+            self.app.attach(self.project, [("../sample.sdf", b"data")])
 
     def test_unusable_sources_and_records_without_identifier_are_not_silent(self):
         path = self.demo / "results.csv"

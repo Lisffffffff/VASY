@@ -8,6 +8,7 @@ services:
       PATENT_INPUT: /input
       PATENT_STATE: /state
       PATENT_EXPORT: /exports
+      PATENT_PUBLIC_URL: ${PATENT_PUBLIC_URL:-http://127.0.0.1:${PATENT_PORT:-8000}}
     volumes:
       - ${PATENT_INPUT_DIR:-./input}:/input:ro
       - ${PATENT_EXPORT_DIR:-./exports}:/exports
