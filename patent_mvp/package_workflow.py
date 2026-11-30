@@ -96,16 +96,31 @@ class PatentPackages:
             raise ValueError("Название папки проекта: до 64 букв, цифр, пробелов, дефисов или подчёркиваний.")
         root = self.workspace.input_dir
         path = root / project
-        if path.resolve() != path or path.exists() and not path.is_dir():
-            raise ValueError("Выберите обычную папку проекта во входных материалах.")
+        try:
+            if path.resolve() != path or path.exists() and not path.is_dir():
+                raise ValueError("Выберите обычную папку проекта во входных материалах.")
+        except PermissionError:
+            # The chat workflow does not depend on the optional input mount.
+            pass
         return path
 
-    def files(self, folder: Path) -> dict[str, tuple[Path, str]]:
+    @staticmethod
+    def local_entries(directory: Path, warnings: set[str] | None = None) -> list[Path]:
+        try:
+            return list(directory.iterdir()) if not directory.is_symlink() else []
+        except (FileNotFoundError, NotADirectoryError):
+            return []
+        except PermissionError:
+            if warnings is not None:
+                warnings.add("Локальная папка недоступна для чтения. Можно продолжить с вложениями из чата или через форму загрузки.")
+            return []
+
+    def files(self, folder: Path, warnings: set[str] | None = None) -> dict[str, tuple[Path, str]]:
         found = {}
         for directory, origin in ((folder, "project_folder"), (self.attachments / folder.name, "attachment")):
-            if not directory.is_dir() or directory.is_symlink():
-                continue
-            for path in directory.iterdir():
+            entries = (self.local_entries(directory, warnings) if origin == "project_folder" else
+                       list(directory.iterdir()) if directory.is_dir() and not directory.is_symlink() else [])
+            for path in entries:
                 if (source_name(path.name) and path.suffix.lower() in SOURCE_TYPES
                         and not path.is_symlink() and path.is_file()):
                     found[path.name] = (path, origin)
@@ -212,9 +227,9 @@ class PatentPackages:
             raise ValueError("Укажите название анализа, единицу измерения и файл с методикой.")
         return self.setup(project, {}, assay=(key, Assay(name=name, unit=unit, protocol=protocol)))
 
-    def inputs(self, project: str):
+    def inputs(self, project: str, warnings: set[str] | None = None):
         folder = self.folder(project)
-        available = self.files(folder)
+        available = self.files(folder, warnings)
         inventory = [dict(name=name, kind=SOURCE_TYPES[path.suffix.lower()], origin=origin)
                      for name, (path, origin) in sorted(available.items(), key=lambda item: item[0].casefold())]
         with self.workspace.connect() as db:
@@ -233,17 +248,19 @@ class PatentPackages:
         return package, folder, missing, sources, inventory, detected
 
     def start(self, project: str | None) -> dict:
+        warnings: set[str] = set()
         if project is None:
             root = self.workspace.input_dir
-            names = {path.name for directory in (root, self.attachments) if directory.is_dir()
-                     for path in directory.iterdir() if path.is_dir() and not path.is_symlink()}
+            local = self.local_entries(root, warnings)
+            attached = list(self.attachments.iterdir()) if self.attachments.is_dir() else []
+            names = {path.name for path in (*local, *attached) if path.is_dir() and not path.is_symlink()}
             projects = [name for name in sorted(names) if PROJECT.fullmatch(name) and name.strip() == name
-                        and not (root / name).is_symlink() and self.files(root / name)]
+                        and self.files(root / name, warnings)]
             missing, _ = checklist(Package(), {})
             return {"ok": True, "projects": projects, "ready_to_import": False, "missing_documents": missing,
                     "next_tool": "start_patent", "message": "Назовите проект и прикрепите исходники или выберите существующий проект.",
-                    **workflow_plan()}
-        package, _, missing, _, inventory, detected = self.inputs(project)
+                    "warnings": sorted(warnings), **workflow_plan()}
+        package, _, missing, _, inventory, detected = self.inputs(project, warnings)
         ready = not any(item["stage"] == "draft" for item in missing)
         missing_codes = {item["code"] for item in missing if item["stage"] == "draft"}
         next_tool = ("import_patent_sources" if ready else "attach_patent_files" if not inventory else
@@ -255,7 +272,7 @@ class PatentPackages:
                 "selected_sources": {key: getattr(package, key) for key in ("structures", "measurements", "synthesis")},
                 "assays": {key: item.model_dump() for key, item in package.assays.items()},
                 "missing_documents": missing, "ready_to_import": ready,
-                "next_tool": next_tool, **({} if inventory else {
+                "next_tool": next_tool, "warnings": sorted(warnings), **({} if inventory else {
                     "message": "Прикрепите структуры, таблицы измерений и лабораторные документы. Можно начать с тех файлов, которые уже есть."}),
                 **workflow_plan()}
 

@@ -1,18 +1,63 @@
 """Инструменты MCP для локального сценария сверки."""
+import json
 import os
+from html import escape
 from pathlib import Path
 from typing import Any, Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Field
+from starlette.datastructures import Headers
 from starlette.requests import Request
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .core import Workspace
 from .activity import ActivityRule
 from .package_schema import Filing, StrictModel, workflow_plan
 from .package_workflow import MAX_FILE, PatentPackages
 from .upload import UploadPage
+
+
+SERVER_NAME = "VASY"
+
+
+class BrowserHelp:
+    def __init__(self, app: ASGIApp, path: str):
+        self.app = app
+        self.path = path
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope["method"] == "GET" and scope["path"] == self.path:
+            accept = ",".join(Headers(scope=scope).getlist("accept"))
+            media_types = {item.split(";", 1)[0].strip().lower() for item in accept.split(",")}
+            if "text/html" in media_types and "text/event-stream" not in media_types:
+                base_url = os.getenv("PATENT_PUBLIC_URL", "http://127.0.0.1:8000").rstrip("/")
+                url = base_url + self.path
+                config = {
+                    "mcpServers": {SERVER_NAME: {"type": "http", "url": url}},
+                }
+                config_text = escape(json.dumps(config, indent=2))
+                response = UploadPage.page(
+                    f"<h1>{SERVER_NAME}</h1>"
+                    "<h2>Подключение к MCP</h2>"
+                    f"<p>Адрес сервера: <code>{escape(url)}</code><br>Транспорт: Streamable HTTP</p>"
+                    "<p>Вставьте адрес в настройки MCP вашего ИИ-клиента. "
+                    "Если клиент использует формат <code>mcpServers</code>, скопируйте этот JSON:</p>"
+                    f"<pre><code>{config_text}</code></pre>"
+                    "<p>Чтобы загрузить материалы, попросите ассистента в чате дать ссылку на форму загрузки для вашего проекта.</p>"
+                )
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+class PatentMCP(FastMCP):
+    def streamable_http_app(self):
+        app = super().streamable_http_app()
+        app.add_middleware(BrowserHelp, path=self.settings.streamable_http_path)
+        return app
+
 
 workspace = Workspace(
     Path(os.getenv("PATENT_INPUT", "input")),
@@ -21,8 +66,8 @@ workspace = Workspace(
 )
 packages = PatentPackages(workspace)
 upload_page = UploadPage(packages)
-server = FastMCP(
-    "Патентные черновики",
+server = PatentMCP(
+    SERVER_NAME,
     instructions=("Начните с start_patent. Покажите нумерованный план и список недостающих материалов. "
                   "Предложите прикрепить исходники прямо в чат. Если клиент предоставляет оригиналы вложений, "
                   "передайте их через attach_patent_files. Не просите пользователя вводить Base64 и не "
