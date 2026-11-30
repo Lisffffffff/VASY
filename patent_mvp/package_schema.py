@@ -23,6 +23,40 @@ class Assay(StrictModel):
     protocol: str | None = None
 
 
+class DraftIssue(StrictModel):
+    source: str = Field(min_length=1, max_length=1000)
+    discrepancy: str = Field(min_length=1, max_length=2000)
+    decision: str | None = Field(default=None, min_length=1, max_length=2000)
+
+
+class DraftReview(StrictModel):
+    precision: str | None = Field(default=None, min_length=1, max_length=1000)
+    issues: dict[str, DraftIssue] = Field(default_factory=dict, max_length=100)
+
+
+class ReviewStructure(StrictModel):
+    label: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9 -]{0,59}$")
+    smiles: str = Field(min_length=1, max_length=3000)
+    source: str = Field(min_length=1, max_length=200)
+    locator: str = Field(min_length=1, max_length=150)
+
+
+class ReviewScheme(StrictModel):
+    title: str = Field(min_length=1, max_length=150)
+    source: str = Field(min_length=1, max_length=200)
+    locator: str = Field(min_length=1, max_length=150)
+    steps: list[str] = Field(default_factory=list, max_length=8)
+    reaction_smiles: str | None = Field(default=None, max_length=4000)
+
+
+ARTIFACT_OFFER = {
+    "structural_formulae": "Встроенные 2D-структуры и расчётные молекулярные формулы; для Маркуша — схема каркаса при наличии опоры.",
+    "schemes": "Встроенные схемы реакций по структурным исходникам или схемы документированных этапов, если структуры не установлены.",
+    "sdf": "Отдельный SDF при необходимости; предполагаемые структуры помечаются и не считаются подтверждёнными исходниками.",
+    "claims": "Предложить поддержанные варианты формулы притязаний; не выбирать объём без согласования.",
+}
+
+
 class Filing(StrictModel):
     request: str | None = None
     priority_claimed: bool = False
@@ -131,17 +165,20 @@ STEPS = (
     ("start_patent", "Получить план и список недостающих материалов."),
     ("attach_patent_files, set_patent_details, set_patent_sources, set_patent_assay, import_patent_sources",
      "Прикрепить исходники, уточнить назначение таблиц и методик, затем импортировать материалы."),
-    ("review_patent_records, resolve_patent_record", "Проверить спорные связи и подтвердить их или исключить запись с причиной."),
+    ("read_patent_source, patent_draft_review, review_patent_records, resolve_patent_record",
+     "Сверить исходники, спросить о точности и каждом расхождении, сохранить ответы и проверить связи. "
+     "При неполных данных подготовить черновик для ревью с явными оговорками."),
     ("compare_markush_variants, select_markush_variant", "Сравнить охват вариантов и подтвердить объём притязаний."),
     ("set_activity_rules", "При необходимости задать категории по анализам; исходные результаты сохраняются."),
-    ("build_patent_draft, save_patent_draft", "Собрать англоязычный черновик и при необходимости отредактировать текст."),
-    ("validate_patent_draft, export_patent_draft", "Проверить версию, получить DOCX и сверить его после рендера."),
+    ("build_patent_draft, build_patent_review_draft, save_patent_draft", "Собрать английский черновик с формулами, встроенными схемами и отдельными подробными примерами; при неполном импорте использовать режим ревью."),
+    ("validate_patent_draft, export_patent_draft", "Проверить DOCX со встроенными рисунками и предложить отдельный SDF, если есть представимые структуры."),
     (None, "С патентным специалистом проверить текст, комплект подачи и требования принимающего ведомства."),
 )
 
 
 def workflow_plan() -> dict:
     return {
+        "artifact_offer": ARTIFACT_OFFER,
         "steps": [{"number": index, "tool": tool, "action": action}
                   for index, (tool, action) in enumerate(STEPS, 1)],
         "plan": "\n".join(f"{index}. {action}" for index, (_, action) in enumerate(STEPS, 1)),

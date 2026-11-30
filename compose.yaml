@@ -1,17 +1,16 @@
 services:
   patent:
+    container_name: VASY
     build: .
     ports:
       - "127.0.0.1:${PATENT_PORT:-8000}:8000"
     environment:
       PATENT_HOST: "0.0.0.0"
-      PATENT_INPUT: /input
-      PATENT_STATE: /state
-      PATENT_EXPORT: /exports
+      VASY_DATA_DIR: /data
       PATENT_PUBLIC_URL: ${PATENT_PUBLIC_URL:-http://127.0.0.1:${PATENT_PORT:-8000}}
     volumes:
-      - ${PATENT_INPUT_DIR:-./input}:/input:ro
-      - ${PATENT_EXPORT_DIR:-./exports}:/exports
-      - state:/state
-volumes:
-  state:
+      - type: bind
+        source: ${VASY_DATA_DIR:?Set VASY_DATA_DIR to an existing absolute path outside the repository}
+        target: /data
+        bind:
+          create_host_path: false

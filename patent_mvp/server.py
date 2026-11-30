@@ -14,7 +14,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .core import Workspace
 from .activity import ActivityRule
-from .package_schema import Filing, StrictModel, workflow_plan
+from .package_schema import DraftReview, Filing, ReviewScheme, ReviewStructure, StrictModel, workflow_plan
 from .package_workflow import MAX_FILE, PatentPackages
 from .upload import UploadPage
 
@@ -59,11 +59,23 @@ class PatentMCP(FastMCP):
         return app
 
 
-workspace = Workspace(
-    Path(os.getenv("PATENT_INPUT", "input")),
-    Path(os.getenv("PATENT_STATE", "state")),
-    Path(os.getenv("PATENT_EXPORT", "exports")),
-)
+def configured_workspace() -> Workspace:
+    root = Path(os.environ.get("VASY_DATA_DIR", "")).expanduser()
+    if not root.is_absolute():
+        raise ValueError("Set VASY_DATA_DIR to an existing absolute path outside the application")
+    root = root.resolve()
+    application = Path(__file__).resolve().parents[1]
+    if root.is_relative_to(application) or not root.is_dir():
+        raise ValueError("VASY_DATA_DIR must be an existing directory outside the application")
+    paths = [root / name for name in ("input", "state", "exports")]
+    for path in paths:
+        if path.is_symlink():
+            raise ValueError(f"Storage directory must not be a symbolic link: {path}")
+        path.mkdir(exist_ok=True)
+    return Workspace(*paths)
+
+
+workspace = configured_workspace()
 packages = PatentPackages(workspace)
 upload_page = UploadPage(packages)
 server = PatentMCP(
@@ -78,6 +90,22 @@ server = PatentMCP(
                   "какой столбец содержит результат, в каких он единицах и где методика. "
                   "Если файлов несколько, попросите уточнить назначение. Сами вызовите нужные инструменты "
                   "для сохранения ответов; не просите вводить код, команды или готовить настройки. "
+                  "До написания прочитайте исходники через read_patent_source, даже если пакет неполный. "
+                  "Всегда спросите, с какой точностью выводить исходные и расчётные числа и как их округлять. "
+                  "Спросите про каждое обнаруженное расхождение, приведите значения и места в источниках. "
+                  "Сверяйте коды, названия, формулы, расчётные и измеренные массы, аналитические данные, "
+                  "единицы, названия показателей и границы измерений. Не объясняйте расхождение округлением без проверки. "
+                  "Сохраните вопросы и согласованные ответы через patent_draft_review, пересмотрите их при смене исходников. "
+                  "Не исправляйте исходные данные: отдельно помечайте расчёты и интерпретации. "
+                  "Не ждите новых экспериментов: соберите черновик для ревью из доступных материалов, даже если "
+                  "полный импорт не проходит. В таком случае покажите ограничения и статус предполагаемых структур. "
+                  "В каждом проекте сами предложите и подготовьте структурные формулы, схемы реакций или документированных этапов, "
+                  "варианты формулы притязаний и отдельный SDF при необходимости. При неполном импорте вызовите "
+                  "build_patent_review_draft: передайте полные английские разделы, предполагаемые SMILES со ссылками "
+                  "на источники и документированные схемы; при неизвестной структуре промежуточного продукта используйте подпись, "
+                  "не придумывайте структуру. Проверьте, что рисунки встроены в DOCX, а не только перечислены. "
+                  "На каждый образец дайте свой пример: идентификатор, источник, все записанные условия, выход и "
+                  "аналитику (включая сигналы ЯМР), а при отсутствии деталей так и напишите. "
                   "Не подтверждайте спорные связи и не выбирайте объём притязаний без решения пользователя."),
     host=os.getenv("PATENT_HOST", "127.0.0.1"),
     json_response=True,
@@ -149,6 +177,18 @@ def inspect_patent_measurements(project: str, file: str) -> dict[str, Any]:
 
 
 @server.tool()
+def read_patent_source(project: str, file: str, offset: int = Field(default=0, ge=0)) -> dict[str, Any]:
+    """Прочитать текстовый исходник или строки таблицы до импорта. Продолжить с next_offset."""
+    return respond(packages.read_source, project, file, offset)
+
+
+@server.tool()
+def patent_draft_review(project: str, review: DraftReview | None = None) -> dict[str, Any]:
+    """Прочитать или заменить сверку проекта: согласованная точность, расхождения с источниками и решения пользователя. Открытый вопрос: decision=null."""
+    return respond(packages.draft_review, project, review)
+
+
+@server.tool()
 def set_patent_assay(project: str, column: str, name: str | None = None, unit: str | None = None,
                      protocol: str | None = None, remove: bool = False) -> dict[str, Any]:
     """Сохранить для столбца название анализа, единицу и имя файла с методикой; remove удаляет ошибочную настройку."""
@@ -205,9 +245,18 @@ def set_activity_rules(project: str, version: str, rules: dict[str, ActivityRule
 
 
 @server.tool()
-def build_patent_draft(project: str, version: str, expert_claims: str | None = None) -> dict[str, Any]:
+def build_patent_draft(project: str, version: str, expert_claims: str | None = None,
+                       schemes: list[ReviewScheme] = Field(default_factory=list, max_length=20)) -> dict[str, Any]:
     """Собрать ревизию английского черновика. Для Medium/Broad передать согласованный английский текст формулы."""
-    return respond(packages.build, project, version, expert_claims)
+    return respond(packages.build, project, version, expert_claims, schemes)
+
+
+@server.tool()
+def build_patent_review_draft(project: str, sections: dict[str, str],
+                              structures: list[ReviewStructure] = Field(default_factory=list, max_length=100),
+                              schemes: list[ReviewScheme] = Field(default_factory=list, max_length=20)) -> dict[str, Any]:
+    """Собрать предварительный DOCX-черновик при неполном импорте. Передайте все английские разделы кроме claims, предполагаемые структуры и документированные схемы со ссылками на файлы проекта."""
+    return respond(packages.build_review, project, sections, structures, schemes)
 
 
 @server.tool()
@@ -234,9 +283,9 @@ def validate_patent_draft(project: str, version: str, draft: str) -> dict[str, A
 
 
 @server.tool()
-def export_patent_draft(project: str, version: str, draft: str) -> dict[str, Any]:
-    """Выгрузить проверенный DOCX и JSON-отчёт о происхождении данных. Результат предназначен для ревью."""
-    return respond(packages.export, project, version, draft)
+def export_patent_draft(project: str, version: str, draft: str, include_sdf: bool = False) -> dict[str, Any]:
+    """Выгрузить DOCX со встроенными схемами и отчёт JSON. include_sdf выгружает отдельный SDF при наличии структур."""
+    return respond(packages.export, project, version, draft, include_sdf)
 
 
 if __name__ == "__main__":

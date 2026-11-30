@@ -5,25 +5,27 @@ import hashlib
 import io
 import json
 import re
+import textwrap
 from collections import defaultdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from openpyxl.utils import get_column_letter
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 from rdkit import Chem
-from rdkit.Chem import Draw
+from rdkit.Chem import Draw, rdChemReactions, rdDepictor, rdMolDescriptors
 
 from ingestion import CompoundRecord, SDFParser, TableParser, TextParser
 from ingestion.identifiers import normalize_code
-from src.export.docx_generator import _split_row, export_docx
+from src.export.docx_generator import _split_row, export_docx, markdown_blocks
 from src.export.pct import CYRILLIC, INVALID_XML, SECTIONS, validate_sections
 from src.generation.patent_generator import _markdown_cell
 from src.markush import MarkushBuilder, number_compounds
 
 from .activity import ActivityRule
 from .core import Workspace
-from .package_schema import SOURCE_TYPES, Assay, Filing, Package, checklist, source_name, workflow_plan
+from .package_schema import (SOURCE_TYPES, Assay, DraftReview, Filing, Package, ReviewScheme, ReviewStructure,
+                             checklist, source_name, workflow_plan)
 
 MAX_FILE = 10 * 1024 * 1024
 MAX_PACKAGE = 50 * 1024 * 1024
@@ -33,6 +35,43 @@ PROJECT = re.compile(r"[\w -]{1,64}")
 SYNTHESIS_NAME = re.compile(r"synth|exampl|chemistry|синтез|синтетик|пример|химик", re.I)
 PROTOCOL_NAME = re.compile(r"protocol|assay|method|методик|протокол|биолог", re.I)
 NUMBER = re.compile(r"(?:[<>]=?|[≤≥=])?\s*([+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][+-]?\d+)?)\s*%?")
+OPEN_CLAIMS = "Claim scope remains open for review."
+
+
+def english_single_line(value):
+    return bool(value.strip()) and len(value.splitlines()) == 1 and not (CYRILLIC.search(value) or INVALID_XML.search(value))
+
+
+def printable_source(name):
+    # Keep English document text compatible with the export profile; retain exact names in evidence.
+    return name if english_single_line(name) else name.encode("unicode_escape").decode("ascii")
+
+
+def render_scheme(path, scheme):
+    if scheme["reaction_smiles"]:
+        reaction = rdChemReactions.ReactionFromSmarts(scheme["reaction_smiles"], useSmiles=True)
+        draw = Draw.MolDraw2DCairo(1000, 360)
+        draw.drawOptions().useBWAtomPalette()
+        draw.DrawReaction(reaction)
+        draw.FinishDrawing()
+        path.write_bytes(draw.GetDrawingText())
+        return
+    steps = [textwrap.wrap(step, 59, break_long_words=True) for step in scheme["steps"]]
+    heights = [max(64, 34 + 29 * len(lines)) for lines in steps]
+    image = Image.new("RGB", (950, 24 + sum(heights) + 35 * (len(steps) - 1)), "white")
+    canvas = ImageDraw.Draw(image)
+    font = ImageFont.load_default(size=25)
+    y = 12
+    for index, (lines, height) in enumerate(zip(steps, heights)):
+        canvas.rounded_rectangle((24, y, 926, y + height), radius=12, outline="black", width=3)
+        for line_index, line in enumerate(lines):
+            canvas.text((475, y + 20 + line_index * 29), line, anchor="mt", font=font, fill="black")
+        y += height
+        if index + 1 < len(steps):
+            canvas.line((475, y, 475, y + 29), fill="black", width=3)
+            canvas.polygon(((468, y + 25), (482, y + 25), (475, y + 34)), fill="black")
+            y += 35
+    image.save(path)
 
 
 def encode(value) -> str:
@@ -73,6 +112,9 @@ class PatentPackages:
                 );
                 CREATE TABLE IF NOT EXISTS patent_setup (
                     project TEXT PRIMARY KEY, settings TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS patent_draft_reviews (
+                    project TEXT PRIMARY KEY, review TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS patent_resolutions (
                     project TEXT, version TEXT, record TEXT, decision TEXT,
@@ -247,6 +289,36 @@ class PatentPackages:
         missing, sources = checklist(package, {name: item[0] for name, item in available.items()})
         return package, folder, missing, sources, inventory, detected
 
+    def draft_review(self, project: str, review: DraftReview | None = None) -> dict:
+        self.folder(project)
+        with self.workspace.connect() as db:
+            if review is not None:
+                db.execute("INSERT INTO patent_draft_reviews VALUES (?, ?) "
+                           "ON CONFLICT(project) DO UPDATE SET review=excluded.review", (project, review.model_dump_json()))
+            row = db.execute("SELECT review FROM patent_draft_reviews WHERE project=?", (project,)).fetchone()
+        return {"ok": True, "project": project, "review": DraftReview.model_validate_json(row["review"]).model_dump()
+                if row else None}
+
+    def read_source(self, project: str, file: str, offset: int = 0) -> dict:
+        item = self.files(self.folder(project)).get(file)
+        if item is None or SOURCE_TYPES[item[0].suffix.lower()] not in {"notes", "measurements"}:
+            raise ValueError("Выберите текстовый документ или таблицу из списка файлов проекта.")
+        path = item[0]
+        if path.stat().st_size > MAX_FILE:
+            raise ValueError("Размер файла превышает 10 МиБ.")
+        try:
+            if SOURCE_TYPES[path.suffix.lower()] == "notes":
+                records = [dict(position=r.source.position, text=r.text) for r in TextParser().parse(path)]
+            else:
+                records = [dict(position=r.source.position, sheet=r.source.sheet, values=r.raw_values)
+                           for r in TableParser(keep_unlabelled=True).parse(path)]
+        except Exception as error:
+            raise ValueError("Не удалось прочитать исходный файл.") from error
+        text = encode(records)
+        end = offset + 16000
+        return {"ok": True, "file": file, "offset": offset, "text_fragment": text[offset:end],
+                "next_offset": end if end < len(text) else None}
+
     def start(self, project: str | None) -> dict:
         warnings: set[str] = set()
         if project is None:
@@ -269,10 +341,12 @@ class PatentPackages:
                      "set_patent_assay" if any(code.startswith("protocol:") for code in missing_codes) else
                      "set_patent_filing" if "drawings" in missing_codes else "set_patent_details")
         return {"ok": True, "project": project, "files": inventory, "detected_sources": detected,
+                "draft_review": self.draft_review(project)["review"],
                 "selected_sources": {key: getattr(package, key) for key in ("structures", "measurements", "synthesis")},
                 "assays": {key: item.model_dump() for key, item in package.assays.items()},
                 "missing_documents": missing, "ready_to_import": ready,
-                "next_tool": next_tool, "warnings": sorted(warnings), **({} if inventory else {
+                "next_tool": next_tool, "review_tool": "build_patent_review_draft" if inventory else None,
+                "warnings": sorted(warnings), **({} if inventory else {
                     "message": "Прикрепите структуры, таблицы измерений и лабораторные документы. Можно начать с тех файлов, которые уже есть."}),
                 **workflow_plan()}
 
@@ -302,7 +376,8 @@ class PatentPackages:
     def import_package(self, project: str) -> dict:
         package, folder, missing, sources, _, _ = self.inputs(project)
         if any(item["stage"] == "draft" for item in missing):
-            return {"ok": False, "code": "incomplete_package", "missing_documents": missing}
+            return {"ok": False, "code": "incomplete_package", "missing_documents": missing,
+                    "review_tool": "build_patent_review_draft"}
         if len({assay.name for assay in package.assays.values()}) != len(package.assays):
             raise ValueError("Укажите разные названия для разных анализов.")
         if any(key != key.strip().lower() or not key for key in package.assays):
@@ -476,6 +551,8 @@ class PatentPackages:
 
     def compare(self, project, version):
         snapshot = self.snapshot(project, version)
+        if snapshot.get("provisional"):
+            return {"ok": True, "variants": [], "warning": "Объём Маркуша нельзя определить по неподтверждённым структурам."}
         if candidate := self.options(project, version).get("markush"):
             return {**candidate["comparison"], "core_url": candidate["core_url"]}
         exact = dict(scope_level="Exact", coverage=100.0, covered_compounds=[item["id"] for item in snapshot["compounds"]],
@@ -532,8 +609,10 @@ class PatentPackages:
             db.execute("INSERT OR IGNORE INTO patent_drafts VALUES (?, ?, ?, ?)", (project, version, draft, encode(payload)))
         return {"ok": True, "project": project, "version": version, "draft": draft}
 
-    def build(self, project, version, expert_claims=None):
+    def build(self, project, version, expert_claims=None, schemes=()):
         snapshot = self.snapshot(project, version)
+        if snapshot.get("provisional"):
+            raise ValueError("Для подтверждённой формулы импортируйте проверенные исходники отдельной версией.")
         review = self.review(project, version)
         if review["pending"]:
             return {"ok": False, "code": "pending_review", "pending": review["pending"], "missing_documents": []}
@@ -557,8 +636,96 @@ class PatentPackages:
             return {"ok": False, "code": "missing_evidence", "missing_documents": [
                 dict(item, status="missing", path=None) for item in missing]}
         sections, figures = make_sections(package, snapshot, chosen, options, expert_claims)
-        payload = dict(sections=sections, figures=figures, scope=scope, options=options, records=review["records"])
-        return {**self.store_draft(project, version, payload), "next_tool": "validate_patent_draft"}
+        prepared_schemes = self.add_schemes(sections, figures, schemes, snapshot["source_hashes"])
+        payload = dict(sections=sections, figures=figures, schemes=prepared_schemes, scope=scope, options=options, records=review["records"])
+        return {**self.store_draft(project, version, payload), "next_tool": "validate_patent_draft",
+                "draft_review": self.draft_review(project)["review"]}
+
+    def build_review(self, project, sections, structures: list[ReviewStructure], schemes: list[ReviewScheme]):
+        package, _, missing, _, inventory, _ = self.inputs(project)
+        if not inventory:
+            raise ValueError("Добавьте исходники проекта перед сборкой черновика для ревью.")
+        if set(sections) != set(SECTIONS) - {"claims"} or any(len(text) > 500_000 for text in sections.values()):
+            raise ValueError("Передайте все разделы описания и реферат без claims; до 500 000 символов на раздел.")
+        files = self.files(self.folder(project))
+        for entry in structures:
+            if entry.source not in files:
+                raise ValueError(f"Источник не найден в проекте: {entry.source}.")
+            if not english_single_line(entry.locator):
+                raise ValueError("Для иллюстраций нужны непустые однострочные английские подписи и ссылки.")
+        compounds = []
+        figures = {}
+        structure_lines = []
+        labels = set()
+        for index, item in enumerate(structures, 1):
+            mol = Chem.MolFromSmiles(item.smiles)
+            if mol is None or not 1 <= mol.GetNumAtoms() <= 250 or item.label.casefold() in labels:
+                raise ValueError(f"Проверьте SMILES и уникальность метки {item.label}.")
+            labels.add(item.label.casefold())
+            smiles = Chem.MolToSmiles(mol, isomericSmiles=True)
+            formula = rdMolDescriptors.CalcMolFormula(mol)
+            name = f"formula-{index}.png"
+            figures[name] = smiles
+            compounds.append(dict(id=item.label, smiles=smiles, molecular_formula=formula,
+                                  status="provisional", sources=[dict(path=item.source, position=item.locator)]))
+            structure_lines.extend([f"![Formula ({index}). Intended structure {item.label}; identity unverified.]({name})",
+                                    f"Calculated molecular formula: {formula}. Source: {printable_source(item.source)}, {item.locator}."])
+        sections = dict(sections, claims=f"## CLAIMS\n\n{OPEN_CLAIMS}")
+        if structure_lines:
+            sections["detailed_description"] += "\n\n### Intended structures\n" + "\n".join(structure_lines)
+        by_name = self.add_schemes(sections, figures, schemes, files)
+        validation = validate_sections(sections, set(figures), open_claims_note=OPEN_CLAIMS)
+        if not validation["ok"]:
+            return validation
+        hashes = {}
+        total = 0
+        for entry in inventory:
+            name = entry["name"]
+            data = bounded_read(files[name][0])
+            total += len(data)
+            if total > MAX_PACKAGE:
+                raise ValueError("Пакет превышает 50 МиБ.")
+            hashes[name] = hashlib.sha256(data).hexdigest()
+        snapshot = dict(package=package.model_dump(mode="json"), source_folder=project, source_hashes=hashes,
+                        compounds=compounds, records=[], protocols={}, provisional=True, missing_documents=missing)
+        version = digest(snapshot)
+        with self.workspace.connect() as db:
+            db.execute("INSERT OR IGNORE INTO patent_packages VALUES (?, ?, ?)", (project, version, encode(snapshot)))
+        payload = dict(sections=sections, figures=figures, schemes=by_name, scope=None, options={}, records=[],
+                       draft_review=self.draft_review(project)["review"])
+        return {**self.store_draft(project, version, payload), "next_tool": "validate_patent_draft",
+                "provisional": True, "figures": list(figures), "missing_documents": missing}
+
+    @staticmethod
+    def add_schemes(sections, figures, schemes, sources):
+        by_name = {}
+        scheme_lines = []
+        for index, item in enumerate(schemes, 1):
+            if item.source not in sources:
+                raise ValueError(f"Источник схемы не найден: {item.source}.")
+            if not all(map(english_single_line, (item.title, item.locator, *item.steps))):
+                raise ValueError("Для схемы нужны однострочные английские подписи и ссылки.")
+            if item.reaction_smiles:
+                try:
+                    reaction = rdChemReactions.ReactionFromSmarts(item.reaction_smiles, useSmiles=True)
+                    if not reaction.GetNumReactantTemplates() or not reaction.GetNumProductTemplates():
+                        raise ValueError
+                    rdChemReactions.SanitizeRxnAsMols(reaction)
+                except (ValueError, RuntimeError, AttributeError) as error:
+                    raise ValueError(f"Некорректный reaction SMILES для схемы {index}.") from error
+            elif not 2 <= len(item.steps) <= 8:
+                raise ValueError("Для блок-схемы укажите от двух до восьми документированных этапов.")
+            if any(len(step) > 130 for step in item.steps):
+                raise ValueError("Подпись этапа схемы должна быть не длиннее 130 символов.")
+            name = f"scheme-{index}.png"
+            figures[name] = None
+            by_name[name] = item.model_dump()
+            title = item.title.replace("]", ")")
+            scheme_lines.extend([f"![Scheme {index}. {title}]({name})",
+                                 f"Source: {printable_source(item.source)}, {item.locator}."])
+        if scheme_lines:
+            sections["detailed_description"] += "\n\n### Preparation schemes\n" + "\n".join(scheme_lines)
+        return by_name
 
     def get_draft(self, project, version, draft):
         self.snapshot(project, version)
@@ -573,13 +740,22 @@ class PatentPackages:
         payload = self.get_draft(project, version, draft)
         if not sections or any(key not in SECTIONS or len(value) > 500_000 for key, value in sections.items()):
             raise ValueError("Укажите существующие разделы, до 500 000 символов на раздел.")
+        if self.snapshot(project, version).get("provisional") and "claims" in sections:
+            raise ValueError("В предварительном режиме объём притязаний остаётся открытым.")
         payload["sections"].update(sections)
         return self.store_draft(project, version, payload)
 
     def validate(self, project, version, draft):
         snapshot = self.snapshot(project, version)
         payload = self.get_draft(project, version, draft)
-        result = validate_sections(payload["sections"], set(payload["figures"]))
+        provisional = snapshot.get("provisional", False)
+        result = validate_sections(payload["sections"], set(payload["figures"]),
+                                   open_claims_note=OPEN_CLAIMS if provisional else None)
+        if provisional:
+            referenced = {name for text in payload["sections"].values() for name in re.findall(
+                r"(?m)^!\[[^\]\n]+\]\(([A-Za-z0-9_-]+\.png)\)$", text)}
+            if set(payload["figures"]) - referenced:
+                result["errors"].append("В черновике не размещены все сформированные иллюстрации.")
         package = Package.model_validate(snapshot["package"])
         cover_text = [package.title, *package.applicants, *package.inventors, package.filing.priority_details or "",
                       package.filing.representative or ""]
@@ -588,21 +764,23 @@ class PatentPackages:
         if any(INVALID_XML.search(value) for value in cover_text):
             result["errors"].append("В реквизитах титула есть управляющие символы.")
         for key, text in payload["sections"].items():
-            lines = [line for line in text.splitlines() if line.startswith("|")]
-            if not lines:
-                continue
-            rows = [_split_row(line) for line in lines]
-            columns = len(rows[0])
-            if (key == "claims" or len(lines) < 3 or not 2 <= columns <= 8
-                    or any(len(row) != columns for row in rows) or any(not line.endswith("|") for line in lines)
-                    or not all(re.fullmatch(r":?-{3,}:?", part) for part in rows[1])):
-                result["errors"].append(f"Раздел {key}: некорректная или неподдерживаемая таблица.")
-        for index, name in enumerate(package.filing.drawings, 1):
+            for is_table, lines in markdown_blocks(text.splitlines()):
+                if not is_table:
+                    continue
+                rows = [_split_row(line) for line in lines]
+                columns = len(rows[0])
+                if (key == "claims" or len(lines) < 3 or not 2 <= columns <= 8
+                        or any(len(row) != columns for row in rows) or any(not line.endswith("|") for line in lines)
+                        or not all(re.fullmatch(r":?-{3,}:?", part) for part in rows[1])):
+                    result["errors"].append(f"Раздел {key}: некорректная или неподдерживаемая таблица.")
+        filing_drawings = [] if provisional else package.filing.drawings
+        for index, name in enumerate(filing_drawings, 1):
             path = self.assets(project, version) / f"drawing-{index}.png"
             if not path.is_file() or hashlib.sha256(bounded_read(path)).hexdigest() != snapshot["source_hashes"][name]:
                 result["errors"].append(f"Лист чертежей {index} отсутствует или изменён.")
-        result["missing_documents"] = self.filing_documents(snapshot)
-        for index, _ in enumerate(package.filing.drawings, 1):
+        result["missing_documents"] = snapshot["missing_documents"] if provisional else self.filing_documents(snapshot)
+        result["provisional"] = provisional
+        for index, _ in enumerate(filing_drawings, 1):
             description = payload["sections"].get("detailed_description", "")
             if not re.search(rf"\bFig\.\s+{index}\b", description, re.I):
                 result["errors"].append(f"В описании нет ссылки на Fig. {index}.")
@@ -616,7 +794,7 @@ class PatentPackages:
         missing, _ = checklist(package, {name: item[0] for name, item in self.files(base).items()})
         return [entry for entry in missing if entry["stage"] == "filing"]
 
-    def export(self, project, version, draft):
+    def export(self, project, version, draft, include_sdf=False):
         validation = self.validate(project, version, draft)
         if not validation["ok"]:
             return validation
@@ -632,6 +810,10 @@ class PatentPackages:
             figures = {}
             for name, smiles in payload["figures"].items():
                 path = Path(folder) / name
+                if name in payload.get("schemes", {}):
+                    render_scheme(path, payload["schemes"][name])
+                    figures[name] = path
+                    continue
                 if name == "markush-core.png":
                     path.write_bytes(base64.b64decode(payload["options"]["markush"]["core_png"]))
                     figures[name] = path
@@ -644,20 +826,41 @@ class PatentPackages:
                 path.write_bytes(draw.GetDrawingText())
                 figures[name] = path
             drawings = [self.assets(project, version) / f"drawing-{index}.png"
-                        for index in range(1, len(package.filing.drawings) + 1)]
+                        for index in range(1, len(package.filing.drawings) + 1) if not validation["provisional"]]
             with self.workspace.temporary_file(target) as temporary:
                 export_docx({key: payload["sections"][key] for key in SECTIONS}, None, temporary, figures=figures,
-                            title=package.title, pct_cover=cover, drawings=drawings)
+                            title=package.title, pct_cover=cover, drawings=drawings,
+                            review_label="PROVISIONAL DRAFT FOR REVIEW — NOT FOR FILING" if validation["provisional"] else None,
+                            open_claims_note=OPEN_CLAIMS if validation["provisional"] else None)
         evidence = target.with_suffix(".evidence.json")
         with self.workspace.temporary_file(evidence) as temporary:
             temporary.write_text(json.dumps(dict(project=project, version=version, draft=draft,
                 source_folder=snapshot.get("source_folder", str(Path(snapshot.get("manifest", "")).parent)),
                 source_hashes=snapshot["source_hashes"], compounds=snapshot["compounds"],
                 records=payload["records"], protocols=snapshot["protocols"],
+                schemes=payload.get("schemes", {}), draft_review=payload.get("draft_review"),
                 options={key: value if key != "markush" else value["comparison"]
                          for key, value in payload["options"].items()},
                 validation=validation), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        sdf = None
+        if include_sdf and snapshot["compounds"]:
+            sdf = target.with_suffix(".provisional.sdf" if validation["provisional"] else ".sdf")
+            with self.workspace.temporary_file(sdf) as temporary:
+                writer = Chem.SDWriter(str(temporary))
+                try:
+                    for item in snapshot["compounds"]:
+                        mol = Chem.MolFromSmiles(item["smiles"])
+                        rdDepictor.Compute2DCoords(mol)
+                        mol.SetProp("_Name", item["id"])
+                        mol.SetProp("StructureStatus", "PROVISIONAL — IDENTITY UNVERIFIED" if validation["provisional"] else "SOURCE STRUCTURE")
+                        mol.SetProp("MolecularFormula", rdMolDescriptors.CalcMolFormula(mol))
+                        mol.SetProp("Provenance", encode(item["sources"]))
+                        writer.write(mol)
+                finally:
+                    writer.close()
         return {**validation, "kind": "pct_review_draft", "path": target.relative_to(self.workspace.export_dir).as_posix(),
+                "sdf_available": bool(snapshot["compounds"]),
+                "sdf_path": sdf.relative_to(self.workspace.export_dir).as_posix() if sdf else None,
                 "evidence_path": evidence.relative_to(self.workspace.export_dir).as_posix()}
 
 
@@ -668,7 +871,10 @@ def make_sections(package, snapshot, chosen, options, expert_claims):
         by_compound[row["resolution"]["compound"]].append(row)
     figures = {f"formula-{index}.png": item["smiles"] for index, item in enumerate(snapshot["compounds"], 1)}
     formula_lines = [f"![Chemical structure of Compound {index}.]({name})" for index, name in enumerate(figures, 1)]
-    description = ["The chemical structures of the disclosed compounds are identified below.", *formula_lines]
+    description = ["The chemical structures of the disclosed compounds are identified below."]
+    for item, line in zip(snapshot["compounds"], formula_lines):
+        formula = rdMolDescriptors.CalcMolFormula(Chem.MolFromSmiles(item["smiles"]))
+        description.extend([line, f"Calculated molecular formula of {item['id']}: {formula}."])
     variant = options["scope"]["variant"]
     if variant != "Exact" and "markush" in options:
         figures["markush-core.png"] = None
@@ -688,10 +894,17 @@ def make_sections(package, snapshot, chosen, options, expert_claims):
         description.extend(f"Fig. {index} reproduces the corresponding supporting illustration."
                            for index in range(1, len(package.filing.drawings) + 1))
     examples = []
+    example_number = 0
     for item in snapshot["compounds"]:
         for row in by_compound[item["id"]]:
             if row["kind"] == "synthesis":
-                examples.extend([f"### Experimental example for {item['id']}", *text_lines(row["text"])])
+                example_number += 1
+                source = row["source"]
+                identifiers = ", ".join(row["codes"])
+                examples.extend([f"### Example {example_number}. {item['id']}",
+                                 f"Source: {source['path']}, position {source['position']}."
+                                 + (f" Sample identifiers: {identifiers}." if identifiers else ""),
+                                 *text_lines(row["text"])])
     for column, assay in package.assays.items():
         examples.append(f"### {assay.name}")
         for protocol in snapshot["protocols"][column]:

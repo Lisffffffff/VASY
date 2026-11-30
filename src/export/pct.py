@@ -18,7 +18,7 @@ MANUAL_CHECKS = [
 ]
 
 
-def validate_sections(sections: dict[str, str], figures: set[str]) -> dict:
+def validate_sections(sections: dict[str, str], figures: set[str], *, open_claims_note: str | None = None) -> dict:
     errors = []
     warnings = []
     if set(sections) != set(SECTIONS):
@@ -42,9 +42,12 @@ def validate_sections(sections: dict[str, str], figures: set[str]) -> dict:
     if not 50 <= words <= 150:
         warnings.append(f"Реферат: {words} слов; PCT 8.1 рекомендует 50–150 для английского текста.")
     claims = sections.get("claims", "").partition("\n")[2].strip()
-    if not claims:
+    open_claims = open_claims_note is not None and claims == open_claims_note
+    if open_claims:
+        warnings.append("Объём притязаний открыт; документ предназначен только для ревью.")
+    elif not claims:
         errors.append("Нет пунктов формулы изобретения.")
-    for index, block in enumerate(re.split(r"\n\s*\n", claims), 1):
+    for index, block in enumerate([] if open_claims else re.split(r"\n\s*\n", claims), 1):
         claim = " ".join(FIGURE.sub("", block).split())
         match = re.fullmatch(r"(\d+)\.\s+(.+\.)", claim)
         if match is None or int(match[1]) != index:

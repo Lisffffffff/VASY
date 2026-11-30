@@ -2,7 +2,7 @@
 import argparse
 import json
 import re
-from itertools import count
+from itertools import count, groupby
 from pathlib import Path
 
 from docx import Document
@@ -107,6 +107,10 @@ def _split_row(line: str) -> list[str]:
             value.append(char)
     cells.append("".join(value).strip())
     return cells
+
+
+def markdown_blocks(lines):
+    return [(is_table, list(group)) for is_table, group in groupby(lines, key=lambda line: line.startswith("|"))]
 
 
 def _example_table(document, lines: list[str], *, pct: bool = False) -> None:
@@ -260,7 +264,7 @@ def export_docx(sections: dict[str, str], formula: Path | None, output: Path, *,
                 review_label: str | None = None, font_name: str = "Courier New",
                 paragraph_gap: float = 6, line_height_pt: float | None = None,
                 table_on_new_page: bool = False, pct_cover: dict | None = None,
-                drawings: list[Path] | None = None) -> None:
+                drawings: list[Path] | None = None, open_claims_note: str | None = None) -> None:
     pct = pct_cover is not None
     document = Document()
     document.core_properties.title = title
@@ -284,12 +288,19 @@ def export_docx(sections: dict[str, str], formula: Path | None, output: Path, *,
         heading.paragraph_format.page_break_before = (key == "claims" if pct else
             key in {"technical_field", "claims", "abstract"} or review_draft and key == "detailed_description")
         if key == "claims":
-            _add_claims(document, "\n".join(lines[1:]), paragraph_numbers, figures, pct=pct)
+            contents = "\n".join(lines[1:]).strip()
+            if open_claims_note is not None and contents == open_claims_note:
+                document.add_paragraph(contents)
+            else:
+                _add_claims(document, contents, paragraph_numbers, figures, pct=pct)
             continue
-        table_lines = [line for line in lines[1:] if line.startswith("|")]
-        body = [line for line in lines[1:] if line and not line.startswith("|")]
-        table_caption = next((i for i, line in enumerate(body) if line.startswith("Table 1")), len(body))
+        body = []
+        for is_table, block in markdown_blocks(lines[1:]):
+            body.extend([block] if is_table else filter(None, block))
         for index, line in enumerate(body):
+            if isinstance(line, list):
+                _example_table(document, line, pct=pct)
+                continue
             figure = _FIGURE.fullmatch(line)
             if (key == "detailed_description" or number_prose_only) and line.startswith("### "):
                 document.add_heading(line[4:], 2)
@@ -312,13 +323,11 @@ def export_docx(sections: dict[str, str], formula: Path | None, output: Path, *,
                 paragraph.add_run(prefix + line).bold = True
             else:
                 paragraph = document.add_paragraph(prefix + line)
-                if table_on_new_page and table_lines and index == table_caption:
+                following = body[index + 1] if index + 1 < len(body) else ""
+                if table_on_new_page and isinstance(following, list):
                     paragraph.paragraph_format.page_break_before = True
-                if ((table_lines and index >= table_caption)
-                        or (index + 1 < len(body) and _FIGURE.fullmatch(body[index + 1]))):
+                if isinstance(following, list) or _FIGURE.fullmatch(following):
                     paragraph.paragraph_format.keep_with_next = True
-        if table_lines:
-            _example_table(document, table_lines, pct=pct)
     if pct and drawings:
         drawing_section = document.add_section(WD_SECTION_START.NEW_PAGE)
         drawing_section.top_margin = Cm(2.5)
@@ -353,4 +362,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
