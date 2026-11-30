@@ -15,12 +15,17 @@ _RDKIT_METADATA = {"_Name", "_MolFileInfo", "_MolFileComments", "_MolFileChiralF
 
 
 class SDFParser:
+    def __init__(self, *, strict: bool = False):
+        self.strict = strict
+
     def parse(self, path: str | Path) -> list[CompoundRecord]:
         records = []
         with Path(path).open("rb") as handle:
             supplier = Chem.ForwardSDMolSupplier(handle)
             for index, molecule in enumerate(supplier, 1):
                 if molecule is None or not molecule.GetNumAtoms():
+                    if self.strict:
+                        raise ValueError(f"Invalid SDF record {index}")
                     logger.warning("Skipped invalid SDF record %s:%d", path, index)
                     continue
                 properties = {
@@ -44,6 +49,8 @@ class SDFParser:
                         sources=[SourceRef(path=str(path), position=index)],
                     )
                 except (ValidationError, ValueError, RuntimeError) as error:
+                    if self.strict:
+                        raise ValueError(f"Invalid SDF record {index}") from error
                     logger.warning("Skipped invalid molecule %s:%d: %s", path, index, error)
                     continue
                 records.append(record)

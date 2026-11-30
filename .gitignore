@@ -5,6 +5,8 @@ __pycache__/
 /exports/
 /input/*
 !/input/demo.json
+!/input/pct-demo/
+!/input/pct-demo/*
 
 .coverage
 /output/

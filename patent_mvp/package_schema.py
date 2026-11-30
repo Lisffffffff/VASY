@@ -1,0 +1,133 @@
+"""Input contract and the checklist shown before a project exists."""
+from pathlib import Path
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, allow_inf_nan=False)
+
+
+class Assay(StrictModel):
+    name: str = Field(min_length=1, max_length=120)
+    unit: str = Field(min_length=1, max_length=32)
+    protocol: str | None = None
+
+
+class Filing(StrictModel):
+    request: str | None = None
+    priority_claimed: bool = False
+    priority_details: str | None = None
+    priority_document: str | None = None
+    drawings_required: bool = False
+    drawings: list[str] = Field(default_factory=list, max_length=20)
+    representative_appointed: bool = False
+    representative: str | None = None
+    power_of_attorney: str | None = None
+    sequence_listing_required: bool = False
+    sequence_listing: str | None = None
+
+
+class Package(StrictModel):
+    title: str = Field(default="", max_length=200)
+    applicants: list[str] = Field(default_factory=list, max_length=30)
+    inventors: list[str] = Field(default_factory=list, max_length=50)
+    technical_field: str = ""
+    background: str = ""
+    industrial_applicability: str = ""
+    structures: list[str] = Field(default_factory=list, max_length=20)
+    measurements: list[str] = Field(default_factory=list, max_length=20)
+    synthesis: list[str] = Field(default_factory=list, max_length=20)
+    assays: dict[str, Assay] = Field(default_factory=dict, max_length=20)
+    filing: Filing = Field(default_factory=Filing)
+
+
+def checklist(package: Package, base: Path, root: Path) -> tuple[list[dict], dict[str, Path]]:
+    documents: list[dict] = []
+    sources: dict[str, Path] = {}
+
+    def missing(code, label, *, stage="draft", path=None, status="missing"):
+        documents.append(dict(code=code, document=label, stage=stage, path=path, status=status))
+
+    def files(code, label, names, extensions, *, stage="draft"):
+        if not names:
+            missing(code, label, stage=stage)
+        for name in dict.fromkeys(names):
+            path = (base / name).resolve()
+            if not name or Path(name).is_absolute() or not path.is_relative_to(root):
+                missing(code, label, stage=stage, path=name, status="invalid_path")
+            elif path.suffix.lower() not in extensions:
+                missing(code, label, stage=stage, path=name, status="invalid_format")
+            elif not path.is_file() or not path.stat().st_size:
+                missing(code, label, stage=stage, path=name)
+            elif stage == "draft":
+                sources[name] = path
+
+    for field, label in {
+        "title": "Английское название изобретения",
+        "applicants": "Сведения о заявителях",
+        "inventors": "Сведения об изобретателях",
+        "technical_field": "Английский текст о технической области",
+        "background": "Английский текст об уровне техники",
+        "industrial_applicability": "Английский текст о промышленной применимости",
+    }.items():
+        value = getattr(package, field)
+        if not value or isinstance(value, list) and not all(item.strip() for item in value):
+            missing(field, label)
+
+    text = {".docx", ".txt"}
+    files("structures", "Машиночитаемые структуры (SDF)", package.structures, {".sdf"})
+    files("measurements", "Таблица измерений (XLSX, XLS, XLSM или CSV)", package.measurements,
+          {".xlsx", ".xls", ".xlsm", ".csv"})
+    files("synthesis", "Англоязычные экспериментальные примеры с идентификаторами (DOCX или TXT)",
+          package.synthesis, text)
+    if not package.assays:
+        missing("assays", "Сопоставление колонок измерений с анализами и единицами")
+        missing("protocols", "Англоязычная методика для каждого анализа (DOCX или TXT)")
+    for column, assay in package.assays.items():
+        files(f"protocol:{column}", f"Англоязычная методика: {assay.name}",
+              [assay.protocol] if assay.protocol else [], text)
+
+    filing = package.filing
+    files("pct_request", "Международное заявление PCT/RO/101 или эквивалент в ePCT",
+          [filing.request] if filing.request else [], {".pdf", ".xml"}, stage="filing")
+    if filing.drawings_required or filing.drawings:
+        files("drawings", "Листы чертежей (чёрно-белые PNG)", filing.drawings, {".png"})
+    if filing.priority_claimed:
+        if not filing.priority_details:
+            missing("priority_details", "Реквизиты приоритета", stage="filing")
+        files("priority_document", "Документы о приоритете или подтверждение доступа через DAS",
+              [filing.priority_document] if filing.priority_document else [], {".pdf", ".txt"}, stage="filing")
+    if filing.representative_appointed:
+        if not filing.representative:
+            missing("representative", "Сведения о представителе", stage="filing")
+        if not filing.power_of_attorney:
+            missing("power_of_attorney", "Проверить, требуется ли доверенность у выбранного ведомства",
+                    stage="filing", status="check_applicability")
+        else:
+            files("power_of_attorney", "Доверенность представителя", [filing.power_of_attorney],
+                  {".pdf"}, stage="filing")
+    if filing.sequence_listing_required:
+        files("sequence_listing", "Перечень последовательностей ST.26 XML",
+              [filing.sequence_listing] if filing.sequence_listing else [], {".xml"}, stage="filing")
+    return documents, sources
+
+
+STEPS = (
+    ("start_patent", "Получить план и список недостающих материалов."),
+    ("import_patent_package", "Подготовить манифест, загрузить исходники и зафиксировать версию."),
+    ("review_patent_records, resolve_patent_record", "Проверить спорные связи и подтвердить их или исключить запись с причиной."),
+    ("compare_markush_variants, select_markush_variant", "Сравнить охват вариантов и подтвердить объём притязаний."),
+    ("set_activity_rules", "При необходимости задать категории по анализам; исходные результаты сохраняются."),
+    ("build_patent_draft, save_patent_draft", "Собрать англоязычный черновик и при необходимости отредактировать текст."),
+    ("validate_patent_draft, export_patent_draft", "Проверить версию, получить DOCX и сверить его после рендера."),
+    (None, "С патентным специалистом проверить текст, комплект подачи и требования принимающего ведомства."),
+)
+
+
+def workflow_plan() -> dict:
+    return {
+        "steps": [{"number": index, "tool": tool, "action": action}
+                  for index, (tool, action) in enumerate(STEPS, 1)],
+        "plan": "\n".join(f"{index}. {action}" for index, (_, action) in enumerate(STEPS, 1)),
+    }

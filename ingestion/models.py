@@ -36,6 +36,7 @@ class TableRecord(BaseModel):
     numeric_results: dict[str, float]
     operators: dict[str, str] = Field(default_factory=dict)
     raw_values: dict[str, Any]
+    columns: dict[str, int] = Field(default_factory=dict)
     source: SourceRef
 
 

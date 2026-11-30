@@ -39,6 +39,9 @@ def _numeric(value: object) -> tuple[float, str | None] | None:
 
 
 class TableParser:
+    def __init__(self, *, keep_unlabelled: bool = False):
+        self.keep_unlabelled = keep_unlabelled
+
     def parse(self, path: str | Path) -> list[TableRecord]:
         path = Path(path)
         suffix = path.suffix.lower()
@@ -87,27 +90,32 @@ class TableParser:
         records = []
         for position, row in enumerate(rows[header_index + 1:], header_index + 2):
             code = row[id_index]
-            if pd.isna(code) or not str(code).strip():
-                if any(not pd.isna(value) and str(value).strip() for value in row):
+            has_code = not pd.isna(code) and bool(str(code).strip())
+            if not has_code:
+                if not any(not pd.isna(value) and str(value).strip() for value in row):
+                    continue
+                if not self.keep_unlabelled:
                     logger.warning("Skipped row without compound ID: %s (%s):%d", path, sheet, position)
-                continue
+                    continue
             if isinstance(code, float) and code.is_integer():
                 code = int(code)
             raw = {}
             numeric = {}
             operators = {}
+            coordinates = {}
             for column_index, (name, value) in enumerate(zip(columns, row)):
                 if column_index == id_index or pd.isna(value):
                     continue
                 raw[name] = value
+                coordinates[name] = column_index + 1
                 parsed = _numeric(value)
                 if parsed is not None:
                     numeric[name], operator = parsed
                     if operator is not None:
                         operators[name] = operator
             records.append(TableRecord(
-                internal_codes=[str(code).strip()], numeric_results=numeric,
-                operators=operators, raw_values=raw,
+                internal_codes=[str(code).strip()] if has_code else [], numeric_results=numeric,
+                operators=operators, raw_values=raw, columns=coordinates,
                 source=SourceRef(path=str(path), sheet=sheet, position=position),
             ))
             logger.info("Parsed table row %s (%s):%d", path, sheet, position)

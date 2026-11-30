@@ -66,14 +66,18 @@ def _draw_core(
     drawing.UpdatePropertyCache(strict=False)
     Chem.GetSymmSSSR(drawing)
     drawing.RemoveAllConformers()
-    drawer = Draw.MolDraw2DSVG(760, 560)
+    drawer_type = Draw.MolDraw2DCairo if path.suffix == ".png" else Draw.MolDraw2DSVG
+    drawer = drawer_type(760, 560)
     drawer.drawOptions().useBWAtomPalette()
     for atom_index, label in labels.items():
         drawer.drawOptions().atomLabels[atom_index] = label
     prepared = Draw.rdMolDraw2D.PrepareMolForDrawing(drawing, kekulize=False, addChiralHs=False)
     drawer.DrawMolecule(prepared)
     drawer.FinishDrawing()
-    path.write_text(drawer.GetDrawingText(), encoding="utf-8")
+    if path.suffix == ".png":
+        path.write_bytes(drawer.GetDrawingText())
+    else:
+        path.write_text(drawer.GetDrawingText(), encoding="utf-8")
 
 
 class MarkushBuilder:
@@ -83,6 +87,7 @@ class MarkushBuilder:
         *,
         active_numbers: Iterable[str] | None = None,
         output_dir: str | Path = "output",
+        render_png: bool = False,
     ) -> dict:
         compounds = list(compounds)
         names = [compound.patent_number for compound in compounds]
@@ -183,6 +188,10 @@ class MarkushBuilder:
                           for name, molecule in molecules.items()],
             "variants": variants,
         }
+        if render_png:
+            png = folder / "markush_core.png"
+            _draw_core(molecules[reference_name], core, aligned[reference_name].match, sites, png)
+            report["core_png_path"] = png.as_posix()
         (folder / "markush_variants.json").write_text(
             json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )

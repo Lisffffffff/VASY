@@ -6,6 +6,7 @@ from itertools import count
 from pathlib import Path
 
 from docx import Document
+from docx.enum.section import WD_SECTION_START
 from docx.enum.style import WD_STYLE_TYPE
 from docx.enum.table import WD_TABLE_ALIGNMENT, WD_CELL_VERTICAL_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -28,11 +29,11 @@ _FORMATTING_NOTE = (
 
 
 def _format_styles(document, font_name: str, paragraph_gap: float,
-                   line_height_pt: float | None) -> None:
+                   line_height_pt: float | None, *, pct: bool = False) -> None:
     for name in ("Normal", "Title", "Heading 1", "Heading 2", "Footer"):
         style = document.styles[name]
         style.font.name = font_name
-        style.font.size = Pt(12)
+        style.font.size = Pt(13 if pct else 12)
         style.font.color.rgb = RGBColor(0, 0, 0)
         rpr = style.element.get_or_add_rPr()
         fonts = rpr.rFonts
@@ -62,8 +63,8 @@ def _format_styles(document, font_name: str, paragraph_gap: float,
     subheading.paragraph_format.space_after = Pt(6)
     table_text = document.styles.add_style("Example Table Text", WD_STYLE_TYPE.PARAGRAPH)
     table_text.base_style = document.styles["Normal"]
-    table_text.font.size = Pt(10)
-    table_text.paragraph_format.line_spacing = 1.0
+    table_text.font.size = Pt(13 if pct else 10)
+    table_text.paragraph_format.line_spacing = 1.5 if pct else 1.0
     table_text.paragraph_format.space_after = Pt(0)
     cover_text = document.styles.add_style("Cover Details", WD_STYLE_TYPE.PARAGRAPH)
     cover_text.base_style = document.styles["Normal"]
@@ -108,22 +109,24 @@ def _split_row(line: str) -> list[str]:
     return cells
 
 
-def _example_table(document, lines: list[str]) -> None:
+def _example_table(document, lines: list[str], *, pct: bool = False) -> None:
     if len(lines) < 3:
         raise ValueError("The examples table is missing its header or data.")
     rows = [_split_row(line) for line in [lines[0], *lines[2:]]]
     column_count = len(rows[0])
-    if column_count not in {5, 6} or any(len(row) != column_count for row in rows):
-        raise ValueError("Expected a consistent five- or six-column examples table.")
+    if not 2 <= column_count <= 8 or any(len(row) != column_count for row in rows):
+        raise ValueError("Expected a consistent table with two to eight columns.")
     table = document.add_table(rows=len(rows), cols=column_count)
     table.style = "Table Grid"
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
     table.autofit = False
     if column_count == 6:
         widths = [2.05, 3.80, 2.15, 2.85, 2.95, 2.70]
-    else:
+    elif column_count == 5:
         widths = ([2.7, 2.1, 3.0, 4.1, 4.6] if rows[0][1] == "R1"
                   else [2.2, 2.25, 6.05, 2.0, 4.0])
+    else:
+        widths = [16.5 / column_count] * column_count
     for column, width in zip(table.columns, widths):
         column.width = Cm(width)
     borders = OxmlElement("w:tblBorders")
@@ -158,7 +161,8 @@ def _example_table(document, lines: list[str]) -> None:
                 run.bold = True
                 shade = OxmlElement("w:shd")
                 shade.set(qn("w:fill"), "EFEFEF")
-                cell._tc.get_or_add_tcPr().append(shade)
+                if not pct:
+                    cell._tc.get_or_add_tcPr().append(shade)
 
 
 def _insert_formula(document, formula: Path | None, caption: str, prefix: str, width: float,
@@ -178,13 +182,18 @@ def _insert_formula(document, formula: Path | None, caption: str, prefix: str, w
 
 
 def _publication_cover(document, review_draft: bool, document_title: str,
-                       review_label: str | None) -> None:
+                       review_label: str | None, cover: dict | None = None) -> None:
     title = document.add_paragraph(document_title, style="Title")
     title.paragraph_format.space_before = Pt(138)
     title.paragraph_format.space_after = Pt(22)
     title.runs[0].font.size = Pt(20)
     subtitle = document.add_paragraph("INTERNATIONAL PATENT APPLICATION (DRAFT)", style="Cover Details")
     subtitle.paragraph_format.space_after = Pt(26)
+    if cover is not None:
+        for label, value in cover.items():
+            document.add_paragraph(f"{label}: {value}", style="Cover Details")
+        document.add_paragraph(review_label or "DRAFT FOR REVIEW", style="Cover Details")
+        return
     document.add_paragraph("Applicant: [Applicant Name]", style="Cover Details")
     inventors = document.add_paragraph("Inventors: [Inventor Names]", style="Cover Details")
     inventors.paragraph_format.left_indent = Cm(3)
@@ -212,7 +221,7 @@ def _publication_cover(document, review_draft: bool, document_title: str,
         status.paragraph_format.space_before = Pt(8)
 
 
-def _add_claims(document, text: str, paragraph_numbers, figures: dict[str, Path]) -> None:
+def _add_claims(document, text: str, paragraph_numbers, figures: dict[str, Path], *, pct: bool = False) -> None:
     for index, block in enumerate(re.split(r"\n\s*\n", text.strip()), 1):
         lines = [line.strip() for line in block.splitlines()]
         illustrations = [match for line in lines if (match := _FIGURE.fullmatch(line))]
@@ -223,7 +232,7 @@ def _add_claims(document, text: str, paragraph_numbers, figures: dict[str, Path]
         if re.search(r"[.!?](?=\s)", match[2]):
             raise ValueError(f"Claim {index} must be a single sentence.")
         paragraph = document.add_paragraph(style="Normal")
-        paragraph.add_run(f"[{next(paragraph_numbers):04d}] {claim}").bold = False
+        paragraph.add_run(claim if pct else f"[{next(paragraph_numbers):04d}] {claim}").bold = False
         if illustrations:
             paragraph.paragraph_format.keep_with_next = True
         for position, illustration in enumerate(illustrations):
@@ -233,30 +242,49 @@ def _add_claims(document, text: str, paragraph_numbers, figures: dict[str, Path]
             document.paragraphs[-1].paragraph_format.keep_with_next = position < len(illustrations) - 1
 
 
+def _line_numbers(section, enabled: bool) -> None:
+    properties = section._sectPr
+    current = properties.find(qn("w:lnNumType"))
+    if current is not None:
+        properties.remove(current)
+    if enabled:
+        lines = OxmlElement("w:lnNumType")
+        for attribute, value in {"countBy": "5", "restart": "newPage", "distance": "380"}.items():
+            lines.set(qn(f"w:{attribute}"), value)
+        properties.insert_element_before(lines, "w:pgNumType", "w:cols", "w:formProt", "w:vAlign")
+
+
 def export_docx(sections: dict[str, str], formula: Path | None, output: Path, *,
                 figures: dict[str, Path] | None = None, review_draft: bool = False,
                 title: str = TITLE, number_prose_only: bool = False,
                 review_label: str | None = None, font_name: str = "Courier New",
                 paragraph_gap: float = 6, line_height_pt: float | None = None,
-                table_on_new_page: bool = False) -> None:
+                table_on_new_page: bool = False, pct_cover: dict | None = None,
+                drawings: list[Path] | None = None) -> None:
+    pct = pct_cover is not None
     document = Document()
     document.core_properties.title = title
     document.core_properties.language = "en"
-    _format_styles(document, font_name, paragraph_gap, line_height_pt)
+    _format_styles(document, "Times New Roman" if pct else font_name,
+                   paragraph_gap, None if pct else line_height_pt, pct=pct)
     _format_page(document)
-    _publication_cover(document, review_draft, title, review_label)
+    _publication_cover(document, review_draft, title, review_label, pct_cover)
+    if pct:
+        _line_numbers(document.add_section(WD_SECTION_START.NEW_PAGE), True)
+        document.add_paragraph(title, style="Title")
     figures = figures or {}
     paragraph_numbers = count(1)
     for key, text in sections.items():
         lines = text.splitlines()
         if not lines or not lines[0].startswith("## "):
             raise ValueError(f"Missing Markdown heading for {key}.")
+        if pct and key == "abstract":
+            _line_numbers(document.add_section(WD_SECTION_START.NEW_PAGE), False)
         heading = document.add_heading(lines[0][3:].upper(), 1)
-        heading.paragraph_format.page_break_before = (
-            key in {"technical_field", "claims", "abstract"} or review_draft and key == "detailed_description"
-        )
+        heading.paragraph_format.page_break_before = (key == "claims" if pct else
+            key in {"technical_field", "claims", "abstract"} or review_draft and key == "detailed_description")
         if key == "claims":
-            _add_claims(document, "\n".join(lines[1:]), paragraph_numbers, figures)
+            _add_claims(document, "\n".join(lines[1:]), paragraph_numbers, figures, pct=pct)
             continue
         table_lines = [line for line in lines[1:] if line.startswith("|")]
         body = [line for line in lines[1:] if line and not line.startswith("|")]
@@ -266,7 +294,8 @@ def export_docx(sections: dict[str, str], formula: Path | None, output: Path, *,
             if (key == "detailed_description" or number_prose_only) and line.startswith("### "):
                 document.add_heading(line[4:], 2)
                 continue
-            numbered = key in _NUMBERED_SECTIONS or number_prose_only and key == "abstract"
+            numbered = key not in {"abstract"} if pct else (
+                key in _NUMBERED_SECTIONS or number_prose_only and key == "abstract")
             prefix = f"[{next(paragraph_numbers):04d}] " if numbered else ""
             if figure:
                 caption, name = figure.groups()
@@ -289,10 +318,21 @@ def export_docx(sections: dict[str, str], formula: Path | None, output: Path, *,
                         or (index + 1 < len(body) and _FIGURE.fullmatch(body[index + 1]))):
                     paragraph.paragraph_format.keep_with_next = True
         if table_lines:
-            _example_table(document, table_lines)
-    document.add_heading("NOTE ON FORMATTING", 1)
-    prefix = f"[{next(paragraph_numbers):04d}] " if number_prose_only else ""
-    document.add_paragraph(prefix + _FORMATTING_NOTE)
+            _example_table(document, table_lines, pct=pct)
+    if pct and drawings:
+        drawing_section = document.add_section(WD_SECTION_START.NEW_PAGE)
+        drawing_section.top_margin = Cm(2.5)
+        from PIL import Image
+        for index, path in enumerate(drawings, 1):
+            label = document.add_paragraph(f"Fig. {index}", style="Heading 1")
+            label.paragraph_format.page_break_before = index > 1
+            with Image.open(path) as image:
+                width = min(16.5, 22 * image.width / image.height)
+            _insert_formula(document, path, f"Fig. {index}", "", width, with_caption=False)
+    if not pct:
+        document.add_heading("NOTE ON FORMATTING", 1)
+        prefix = f"[{next(paragraph_numbers):04d}] " if number_prose_only else ""
+        document.add_paragraph(prefix + _FORMATTING_NOTE)
     output.parent.mkdir(parents=True, exist_ok=True)
     document.save(output)
 
@@ -313,5 +353,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
 

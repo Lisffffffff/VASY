@@ -2,15 +2,15 @@ services:
   patent:
     build: .
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${PATENT_PORT:-8000}:8000"
     environment:
       PATENT_HOST: "0.0.0.0"
       PATENT_INPUT: /input
       PATENT_STATE: /state
       PATENT_EXPORT: /exports
     volumes:
-      - ./input:/input:ro
-      - ./exports:/exports
+      - ${PATENT_INPUT_DIR:-./input}:/input:ro
+      - ${PATENT_EXPORT_DIR:-./exports}:/exports
       - state:/state
 volumes:
   state:
