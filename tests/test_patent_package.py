@@ -1,5 +1,4 @@
 import json
-import shutil
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -7,10 +6,12 @@ from zipfile import ZipFile
 
 from docx import Document
 from PIL import Image
+from rdkit import Chem
 
 from patent_mvp.activity import ActivityRule
 from patent_mvp.core import Workspace
 from patent_mvp.package_workflow import PatentPackages
+from patent_mvp.package_schema import Filing
 
 
 class PatentPackageTests(unittest.TestCase):
@@ -22,19 +23,28 @@ class PatentPackageTests(unittest.TestCase):
         self.root = Path(folder.name)
         self.input = self.root / "input"
         self.demo = self.input / self.project
-        shutil.copytree(Path(__file__).resolve().parents[1] / "input" / self.project, self.demo)
+        self.demo.mkdir(parents=True)
+        with Chem.SDWriter(str(self.demo / "structures.sdf")) as writer:
+            for name, smiles in (("C1", "CCO"), ("C2", "CCOC")):
+                mol = Chem.MolFromSmiles(smiles)
+                mol.SetProp("_Name", name)
+                writer.write(mol)
+        (self.demo / "results.csv").write_text("id,reading\nC1,<10.00\nC1,12.50\nC2,25.00\nX99,30.00\n")
+        (self.demo / "examples.txt").write_text("Example C1\nA reference sample was received.\n"
+                                                  "Example C2\nA second sample was received.\n")
+        (self.demo / "protocol.txt").write_text("The readings are supplied as fictional analytical observations.")
         self.app = self.open_app()
+        self.app.setup(self.project, dict(title="Reference compounds", applicants=["Example Ltd"],
+                       inventors=["Alex Example"], technical_field="Chemical reference compounds.",
+                       background="Laboratory reference records include structural information.",
+                       industrial_applicability="The records illustrate analytical documentation."))
+        self.app.set_assay(self.project, "Reading", "Reference reading", "nM", "protocol.txt", False)
 
     def open_app(self):
         return PatentPackages(Workspace(self.input, self.root / "state", self.root / "exports"))
 
-    def update_manifest(self, **changes):
-        manifest_path = self.demo / "package.json"
-        manifest = json.loads(manifest_path.read_text())
-        manifest_path.write_text(json.dumps(dict(manifest, **changes)))
-
     def ready(self, variant="Exact"):
-        imported = self.app.import_package(self.project, None)
+        imported = self.app.import_package(self.project)
         self.assertTrue(imported["ok"], imported)
         key = (self.project, imported["version"])
         self.assertEqual(self.app.build(*key)["code"], "pending_review")
@@ -43,28 +53,44 @@ class PatentPackageTests(unittest.TestCase):
         return key
 
     def test_start_and_missing_documents_distinguish_draft_and_filing(self):
-        start = self.app.start(None, None)
+        start = self.app.start(None)
         self.assertEqual([step["number"] for step in start["steps"]], list(range(1, 9)))
         self.assertIn("1. ", start["plan"])
-        self.update_manifest(filing={"priority_claimed": True, "drawings_required": True,
-                                     "sequence_listing_required": True, "representative_appointed": True})
-        result = self.app.import_package(self.project, None)
+        self.assertIn(self.project, start["projects"])
+        self.app.setup(self.project, {"filing": Filing(priority_claimed=True, drawings_required=True,
+                                                       sequence_listing_required=True, representative_appointed=True)})
+        result = self.app.import_package(self.project)
         missing = {entry["code"]: entry["stage"] for entry in result["missing_documents"]}
         self.assertFalse(result["ok"])
         self.assertEqual(missing["drawings"], "draft")
         for key in ("pct_request", "priority_document", "sequence_listing", "representative"):
             self.assertEqual(missing[key], "filing")
         with self.assertRaises(ValueError):
-            self.app.start(self.project, "../outside.json")
+            self.app.start("../outside")
+
+    def test_discovers_inputs_and_asks_about_ambiguous_files(self):
+        preview = self.app.inspect(self.project, "results.csv")
+        reading = preview["sheets"][0]["columns"][0]
+        self.assertEqual(reading["column"], "reading")
+        self.assertIn("<10.00", reading["examples"])
+        self.assertTrue(self.app.start(self.project)["ready_to_import"])
+        (self.demo / "replicates.csv").write_text("id,reading\nC1,4\n")
+        needs_selection = self.app.start(self.project)
+        self.assertFalse(needs_selection["ready_to_import"])
+        self.assertFalse(needs_selection["selected_sources"]["measurements"])
+        self.app.setup(self.project, {"measurements": ["results.csv", "replicates.csv"]})
+        self.assertTrue(self.open_app().start(self.project)["ready_to_import"])
+        self.app.setup(self.project, {"measurements": ["../other/results.csv"]})
+        self.assertFalse(self.app.start(self.project)["ready_to_import"])
 
     def test_unusable_sources_and_records_without_identifier_are_not_silent(self):
         path = self.demo / "results.csv"
         path.write_text("id,other\nC1,10\n")
-        invalid = self.app.import_package(self.project, None)
+        invalid = self.app.import_package(self.project)
         self.assertEqual(invalid["code"], "unusable_sources")
         self.assertIn("assay_results:reading", {item["code"] for item in invalid["missing_documents"]})
         path.write_text("id,reading\nC1,10\n,14\nC2,unknown\n")
-        imported = self.app.import_package(self.project, None)
+        imported = self.app.import_package(self.project)
         key = (self.project, imported["version"])
         review = self.app.review(*key)
         self.assertEqual(review["pending"], ["R2", "R3"])
@@ -75,13 +101,13 @@ class PatentPackageTests(unittest.TestCase):
     def test_versions_and_decisions_remain_available_independently(self):
         key = self.ready()
         self.app = self.open_app()
-        self.assertEqual(self.app.import_package(self.project, None)["version"], key[1])
+        self.assertEqual(self.app.import_package(self.project)["version"], key[1])
         self.assertFalse(self.app.review(*key)["pending"])
         with self.assertRaises(ValueError):
             self.app.resolve(*key, "R4", "Compound 1", "Cannot alter an existing decision")
         path = self.demo / "results.csv"
         path.write_text(path.read_text().replace("30.00", "31.00"))
-        updated = self.app.import_package(self.project, None)
+        updated = self.app.import_package(self.project)
         self.assertNotEqual(updated["version"], key[1])
         self.assertEqual(updated["pending"], ["R4"])
 
@@ -89,7 +115,7 @@ class PatentPackageTests(unittest.TestCase):
         image = Image.new("L", (40, 30), 255)
         image.putpixel((15, 12), 0)
         image.save(self.demo / "drawing.png")
-        self.update_manifest(filing={"drawings_required": True, "drawings": ["drawing.png"]})
+        self.app.setup(self.project, {"filing": Filing(drawings_required=True, drawings=["drawing.png"])})
         key = self.ready("Narrow")
         self.assertTrue(self.app.compare(*key)["core_url"].endswith("markush_core.svg"))
         rule = ActivityRule.model_validate({"unit": "uM", "bands": [

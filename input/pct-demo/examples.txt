@@ -1,4 +1,0 @@
-Example C1
-In this fictional example, a commercial reference sample was recorded as received. The reference structure was entered into the sample register.
-Example C2
-In this fictional example, a second commercial reference sample was recorded as received. Its reference structure was entered separately into the sample register.

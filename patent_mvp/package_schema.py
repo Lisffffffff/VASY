@@ -3,6 +3,15 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
+STRUCTURE_FILES = {".sdf"}
+MEASUREMENT_FILES = {".csv", ".xls", ".xlsx", ".xlsm"}
+NOTE_FILES = {".txt", ".docx"}
+SOURCE_TYPES = {
+    **dict.fromkeys(STRUCTURE_FILES, "structures"),
+    **dict.fromkeys(MEASUREMENT_FILES, "measurements"),
+    **dict.fromkeys(NOTE_FILES, "notes"),
+    ".png": "drawings", ".pdf": "filing", ".xml": "filing",
+}
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, allow_inf_nan=False)
@@ -54,7 +63,7 @@ def checklist(package: Package, base: Path, root: Path) -> tuple[list[dict], dic
             missing(code, label, stage=stage)
         for name in dict.fromkeys(names):
             path = (base / name).resolve()
-            if not name or Path(name).is_absolute() or not path.is_relative_to(root):
+            if not name or Path(name).name != name or path.parent != root or (base / name).is_symlink():
                 missing(code, label, stage=stage, path=name, status="invalid_path")
             elif path.suffix.lower() not in extensions:
                 missing(code, label, stage=stage, path=name, status="invalid_format")
@@ -75,18 +84,17 @@ def checklist(package: Package, base: Path, root: Path) -> tuple[list[dict], dic
         if not value or isinstance(value, list) and not all(item.strip() for item in value):
             missing(field, label)
 
-    text = {".docx", ".txt"}
-    files("structures", "Машиночитаемые структуры (SDF)", package.structures, {".sdf"})
+    files("structures", "Структуры соединений (SDF)", package.structures, STRUCTURE_FILES)
     files("measurements", "Таблица измерений (XLSX, XLS, XLSM или CSV)", package.measurements,
-          {".xlsx", ".xls", ".xlsm", ".csv"})
+          MEASUREMENT_FILES)
     files("synthesis", "Англоязычные экспериментальные примеры с идентификаторами (DOCX или TXT)",
-          package.synthesis, text)
+          package.synthesis, NOTE_FILES)
     if not package.assays:
         missing("assays", "Сопоставление колонок измерений с анализами и единицами")
         missing("protocols", "Англоязычная методика для каждого анализа (DOCX или TXT)")
     for column, assay in package.assays.items():
         files(f"protocol:{column}", f"Англоязычная методика: {assay.name}",
-              [assay.protocol] if assay.protocol else [], text)
+              [assay.protocol] if assay.protocol else [], NOTE_FILES)
 
     filing = package.filing
     files("pct_request", "Международное заявление PCT/RO/101 или эквивалент в ePCT",
@@ -115,7 +123,8 @@ def checklist(package: Package, base: Path, root: Path) -> tuple[list[dict], dic
 
 STEPS = (
     ("start_patent", "Получить план и список недостающих материалов."),
-    ("import_patent_package", "Подготовить манифест, загрузить исходники и зафиксировать версию."),
+    ("set_patent_details, set_patent_sources, set_patent_assay, import_patent_sources",
+     "Добавить файлы, уточнить назначение таблиц и методик, затем импортировать исходники."),
     ("review_patent_records, resolve_patent_record", "Проверить спорные связи и подтвердить их или исключить запись с причиной."),
     ("compare_markush_variants, select_markush_variant", "Сравнить охват вариантов и подтвердить объём притязаний."),
     ("set_activity_rules", "При необходимости задать категории по анализам; исходные результаты сохраняются."),

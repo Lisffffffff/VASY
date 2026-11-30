@@ -1,9 +1,0 @@
-{
-  "compounds": [
-    {"id": "C1", "label": "Sample A"},
-    {"id": "C2", "label": "Sample B"}
-  ],
-  "examples": [
-    {"id": "E1", "label": "Experiment with sample A or B", "candidates": ["C1", "C2"]}
-  ]
-}

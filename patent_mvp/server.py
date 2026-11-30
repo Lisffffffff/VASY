@@ -8,7 +8,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 from .core import Workspace
 from .activity import ActivityRule
-from .package_schema import workflow_plan
+from .package_schema import Filing, workflow_plan
 from .package_workflow import PatentPackages
 
 workspace = Workspace(
@@ -19,9 +19,12 @@ workspace = Workspace(
 packages = PatentPackages(workspace)
 server = FastMCP(
     "Патентные черновики",
-    instructions=("Новый проект начинайте с start_patent. Покажите пользователю plan целиком и список "
-                  "missing_documents с этапами draft и filing. Не подтверждайте спорную связь и не "
-                  "выбирайте объём притязаний без решения пользователя."),
+    instructions=("Начните с start_patent. Покажите нумерованный план и список недостающих материалов. "
+                  "Общайтесь как с химиком или биологом: спросите название проекта, какие файлы использовать, "
+                  "какой столбец содержит результат, в каких он единицах и где методика. "
+                  "Если файлов несколько, попросите уточнить назначение. Сами вызовите нужные инструменты "
+                  "для сохранения ответов; не просите вводить код, команды или готовить настройки. "
+                  "Не подтверждайте спорные связи и не выбирайте объём притязаний без решения пользователя."),
     host=os.getenv("PATENT_HOST", "127.0.0.1"),
     json_response=True,
     stateless_http=True,
@@ -41,15 +44,56 @@ def respond(fn, *args):
 
 
 @server.tool()
-def start_patent(project: str | None = None, filename: str | None = None) -> dict[str, Any]:
-    """Первый вызов: вернуть нумерованный план и список недостающих материалов для черновика и подачи PCT."""
-    return respond(packages.start, project, filename)
+def start_patent(project: str | None = None) -> dict[str, Any]:
+    """Показать нумерованный план, доступные проекты или файлы выбранного проекта и недостающие материалы."""
+    return respond(packages.start, project)
 
 
 @server.tool()
-def import_patent_package(project: str, filename: str | None = None) -> dict[str, Any]:
-    """Проверить и импортировать пакет из input/<project>/package.json или указанного JSON-манифеста."""
-    return respond(packages.import_package, project, filename)
+def set_patent_details(project: str, title: str | None = None, applicants: list[str] | None = None,
+                       inventors: list[str] | None = None, technical_field: str | None = None,
+                       background: str | None = None, industrial_applicability: str | None = None) -> dict[str, Any]:
+    """Сохранить английское название, заявителей, изобретателей и полученные от пользователя сведения об изобретении."""
+    return respond(packages.setup, project, dict(title=title, applicants=applicants, inventors=inventors,
+                   technical_field=technical_field, background=background, industrial_applicability=industrial_applicability))
+
+
+@server.tool()
+def set_patent_sources(project: str, structures: list[str] | None = None,
+                       measurements: list[str] | None = None, synthesis: list[str] | None = None) -> dict[str, Any]:
+    """Уточнить по названиям файлов проекта, где структуры, таблицы измерений и примеры синтеза."""
+    return respond(packages.setup, project, dict(structures=structures, measurements=measurements, synthesis=synthesis))
+
+
+@server.tool()
+def inspect_patent_measurements(project: str, file: str) -> dict[str, Any]:
+    """Показать заголовки и примеры значений из выбранной таблицы измерений, чтобы уточнить анализ и единицы."""
+    return respond(packages.inspect, project, file)
+
+
+@server.tool()
+def set_patent_assay(project: str, column: str, name: str | None = None, unit: str | None = None,
+                     protocol: str | None = None, remove: bool = False) -> dict[str, Any]:
+    """Сохранить для столбца название анализа, единицу и имя файла с методикой; remove удаляет ошибочную настройку."""
+    return respond(packages.set_assay, project, column, name, unit, protocol, remove)
+
+
+@server.tool()
+def set_patent_filing(project: str, request: str | None = None, priority_claimed: bool | None = None,
+                      priority_details: str | None = None, priority_document: str | None = None,
+                      drawings_required: bool | None = None, drawings: list[str] | None = None,
+                      representative_appointed: bool | None = None, representative: str | None = None,
+                      power_of_attorney: str | None = None, sequence_listing_required: bool | None = None,
+                      sequence_listing: str | None = None) -> dict[str, Any]:
+    """Уточнить применимость и названия дополнительных документов для подачи PCT. Передать только изменённые сведения."""
+    fields = {key: value for key, value in locals().items() if key != "project" and value is not None}
+    return respond(lambda: packages.setup(project, {"filing": Filing(**fields)}))
+
+
+@server.tool()
+def import_patent_sources(project: str) -> dict[str, Any]:
+    """Импортировать файлы выбранного проекта с сохранёнными в диалоге сведениями об исходниках и анализах."""
+    return respond(packages.import_package, project)
 
 
 @server.tool()
@@ -116,36 +160,6 @@ def validate_patent_draft(project: str, version: str, draft: str) -> dict[str, A
 def export_patent_draft(project: str, version: str, draft: str) -> dict[str, Any]:
     """Выгрузить проверенный DOCX и JSON-отчёт о происхождении данных. Результат предназначен для ревью."""
     return respond(packages.export, project, version, draft)
-
-
-@server.tool()
-def import_sources(project: str, filename: str) -> dict[str, Any]:
-    """Импортировать пробный JSON из входной папки и получить ID версии."""
-    return respond(workspace.import_source, project, filename)
-
-
-@server.tool()
-def review_matches(project: str, version: str) -> dict[str, Any]:
-    """Показать кандидатов сопоставления, позиции в источнике и сохранённые решения."""
-    return respond(workspace.review, project, version)
-
-
-@server.tool()
-def record_match_decision(project: str, version: str, example: str, compound: str) -> dict[str, Any]:
-    """Зафиксировать выбор только после того, как пользователь явно выбрал кандидата."""
-    return respond(workspace.decide, project, version, example, compound)
-
-
-@server.tool()
-def export_docx(project: str, version: str) -> dict[str, Any]:
-    """Экспортировать проверенный патентный DOCX для конкретной версии и подтверждённых связей."""
-    return respond(workspace.export, project, version)
-
-
-@server.tool()
-def export_review_report(project: str, version: str) -> dict[str, Any]:
-    """Экспортировать отчёт о сопоставлении образцов и примеров."""
-    return respond(workspace.export_review_report, project, version)
 
 
 if __name__ == "__main__":

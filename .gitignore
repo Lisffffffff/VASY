@@ -1,12 +1,20 @@
-__pycache__/
-.venv/
-.env
+# Local research material, project database, and generated documents
+/input/
 /state/
 /exports/
-/input/*
-!/input/demo.json
-!/input/pct-demo/
-!/input/pct-demo/*
-
-.coverage
 /output/
+
+# Local configuration and secrets
+.env
+.env.*
+/markcode-mcp*.json
+
+# Python and OS artifacts
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.coverage*
+htmlcov/
+.DS_Store

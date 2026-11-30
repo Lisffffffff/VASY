@@ -22,12 +22,14 @@ from src.markush import MarkushBuilder, number_compounds
 
 from .activity import ActivityRule
 from .core import Workspace
-from .package_schema import Package, checklist, workflow_plan
+from .package_schema import SOURCE_TYPES, Assay, Filing, Package, checklist, workflow_plan
 
 MAX_FILE = 10 * 1024 * 1024
 MAX_PACKAGE = 50 * 1024 * 1024
 MAX_RECORDS = 3000
-PROJECT = re.compile(r"[A-Za-z0-9_-]{1,64}")
+PROJECT = re.compile(r"[\w -]{1,64}")
+SYNTHESIS_NAME = re.compile(r"synth|exampl|chemistry|синтез|синтетик|пример|химик", re.I)
+PROTOCOL_NAME = re.compile(r"protocol|assay|method|методик|протокол|биолог", re.I)
 NUMBER = re.compile(r"(?:[<>]=?|[≤≥=])?\s*([+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][+-]?\d+)?)\s*%?")
 
 
@@ -66,6 +68,9 @@ class PatentPackages:
                     project TEXT, version TEXT, snapshot TEXT,
                     PRIMARY KEY (project, version)
                 );
+                CREATE TABLE IF NOT EXISTS patent_setup (
+                    project TEXT PRIMARY KEY, settings TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS patent_resolutions (
                     project TEXT, version TEXT, record TEXT, decision TEXT,
                     PRIMARY KEY (project, version, record),
@@ -83,62 +88,143 @@ class PatentPackages:
                 );
             """)
 
-    def manifest(self, project: str | None, filename: str | None):
-        if project is not None and not PROJECT.fullmatch(project):
-            raise ValueError("ID проекта: 1–64 латинские буквы, цифры, дефисы или подчёркивания.")
+    def folder(self, project: str) -> Path:
+        if not PROJECT.fullmatch(project) or not project.strip() or project != project.strip():
+            raise ValueError("Название папки проекта: до 64 букв, цифр, пробелов, дефисов или подчёркиваний.")
         root = self.workspace.input_dir
-        name = filename or (f"{project}/package.json" if project else "package.json")
-        path = (root / name).resolve()
-        if Path(name).is_absolute() or not path.is_relative_to(root) or path.suffix.lower() != ".json":
-            raise ValueError("Укажите относительный путь к JSON-манифесту внутри input/.")
-        extra = []
-        if not path.is_file():
-            package = Package()
-            extra.append(dict(code="manifest", document="Манифест проекта", stage="draft",
-                              path=name, status="missing"))
-        else:
-            try:
-                content = bounded_read(path)
-            except ValueError as error:
-                package = Package()
-                extra.append(dict(code="manifest", document=str(error), stage="draft",
-                                  path=name, status="unreadable"))
-            else:
-                try:
-                    package = Package.model_validate_json(content)
-                except ValueError:
-                    package = Package()
-                    extra.append(dict(code="manifest", document="Исправный JSON-манифест проекта", stage="draft",
-                                      path=name, status="invalid"))
-        missing, sources = checklist(package, path.parent, root)
-        return package, path, extra + missing, sources
+        path = root / project
+        if path.resolve() != path or path.exists() and not path.is_dir():
+            raise ValueError("Выберите обычную папку проекта во входных материалах.")
+        return path
 
-    def start(self, project: str | None, filename: str | None) -> dict:
-        _, path, missing, _ = self.manifest(project, filename)
-        return {"ok": True, "project": project, "manifest": path.relative_to(self.workspace.input_dir).as_posix(),
-                "missing_documents": missing, "ready_to_import": not any(x["stage"] == "draft" for x in missing),
-                "next_tool": "import_patent_package", **workflow_plan()}
+    def inventory(self, folder: Path) -> list[dict]:
+        if not folder.is_dir():
+            return []
+        return [dict(name=path.name, kind=SOURCE_TYPES[path.suffix.lower()])
+                for path in sorted(folder.iterdir(), key=lambda item: item.name.casefold())
+                if not path.name.startswith((".", "~$")) and path.suffix.lower() in SOURCE_TYPES
+                and not path.is_symlink() and path.is_file()]
 
-    def import_package(self, project: str, filename: str | None) -> dict:
-        package, path, missing, sources = self.manifest(project, filename)
+    def settings(self, db, project: str) -> dict:
+        row = db.execute("SELECT settings FROM patent_setup WHERE project=?", (project,)).fetchone()
+        return json.loads(row["settings"]) if row else {}
+
+    def setup(self, project: str, fields: dict, *, assay: tuple[str, Assay | None] | None = None):
+        self.folder(project)
+        fields = {key: value for key, value in fields.items() if value is not None}
+        if "filing" in fields:
+            fields["filing"] = fields["filing"].model_dump(mode="json", exclude_unset=True)
+        with self.workspace.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            changes = self.settings(db, project)
+            if "filing" in fields:
+                fields["filing"] = dict(changes.get("filing", {}), **fields["filing"])
+            changes.update(fields)
+            if assay is not None:
+                column, value = assay
+                assays = changes.setdefault("assays", {})
+                if value is None:
+                    assays.pop(column, None)
+                else:
+                    assays[column] = value.model_dump(mode="json")
+            Package.model_validate(changes)
+            db.execute("INSERT OR REPLACE INTO patent_setup VALUES (?, ?)", (project, encode(changes)))
+        return self.start(project)
+
+    def set_assay(self, project: str, column: str, name: str | None, unit: str | None,
+                  protocol: str | None, remove: bool):
+        key = column.strip().lower()
+        if not key:
+            raise ValueError("Укажите заголовок столбца с измерениями.")
+        if remove:
+            return self.setup(project, {}, assay=(key, None))
+        if not (name and unit and protocol and protocol.strip()):
+            raise ValueError("Укажите название анализа, единицу измерения и файл с методикой.")
+        return self.setup(project, {}, assay=(key, Assay(name=name, unit=unit, protocol=protocol)))
+
+    def inputs(self, project: str):
+        folder = self.folder(project)
+        inventory = self.inventory(folder)
+        with self.workspace.connect() as db:
+            settings = self.settings(db, project)
+        detected = {}
+        for kind in ("structures", "measurements"):
+            names = [item["name"] for item in inventory if item["kind"] == kind]
+            if len(names) == 1:
+                detected[kind] = names
+        notes = [item["name"] for item in inventory if item["kind"] == "notes"]
+        synthesis = [name for name in notes if SYNTHESIS_NAME.search(name) and not PROTOCOL_NAME.search(name)]
+        if len(synthesis) == 1:
+            detected["synthesis"] = synthesis
+        package = Package.model_validate({**detected, **settings})
+        missing, sources = checklist(package, folder, folder)
+        return package, folder, missing, sources, inventory, detected
+
+    def start(self, project: str | None) -> dict:
+        if project is None:
+            root = self.workspace.input_dir
+            projects = [path.name for path in sorted(root.iterdir()) if PROJECT.fullmatch(path.name)
+                        and path.name.strip() == path.name and not path.is_symlink() and self.inventory(path)] if root.is_dir() else []
+            missing, _ = checklist(Package(), root, root)
+            return {"ok": True, "projects": projects, "ready_to_import": False, "missing_documents": missing,
+                    "next_tool": "start_patent", "message": "Выберите папку проекта или добавьте папку с исходниками.",
+                    **workflow_plan()}
+        package, _, missing, _, inventory, detected = self.inputs(project)
+        ready = not any(item["stage"] == "draft" for item in missing)
+        missing_codes = {item["code"] for item in missing if item["stage"] == "draft"}
+        next_tool = ("import_patent_sources" if ready else
+                     "set_patent_sources" if {"structures", "measurements", "synthesis"} & missing_codes else
+                     "inspect_patent_measurements" if not package.assays else
+                     "set_patent_assay" if any(code.startswith("protocol:") for code in missing_codes) else
+                     "set_patent_filing" if "drawings" in missing_codes else "set_patent_details")
+        return {"ok": True, "project": project, "files": inventory, "detected_sources": detected,
+                "selected_sources": {key: getattr(package, key) for key in ("structures", "measurements", "synthesis")},
+                "assays": {key: item.model_dump() for key, item in package.assays.items()},
+                "missing_documents": missing, "ready_to_import": ready,
+                "next_tool": next_tool, **workflow_plan()}
+
+    def inspect(self, project: str, file: str):
+        folder = self.folder(project)
+        if not any(item["name"] == file and item["kind"] == "measurements" for item in self.inventory(folder)):
+            raise ValueError("Выберите таблицу из списка файлов проекта.")
+        path = folder / file
+        if path.stat().st_size > MAX_FILE:
+            raise ValueError("Размер таблицы превышает 10 МиБ.")
+        try:
+            records = TableParser(keep_unlabelled=True).parse(path)
+        except Exception as error:
+            raise ValueError("Не удалось прочитать таблицу измерений.") from error
+        sheets = defaultdict(dict)
+        for row in records:
+            for column, value in row.raw_values.items():
+                item = sheets[row.source.sheet].setdefault(column, {"column": column, "numeric": False, "examples": []})
+                item["numeric"] |= column in row.numeric_results
+                if len(item["examples"]) < 3 and str(value).strip():
+                    item["examples"].append(str(value)[:100])
+        return {"ok": bool(sheets), "file": file,
+                "sheets": [{"name": sheet, "columns": list(columns.values())} for sheet, columns in sheets.items()],
+                **({} if sheets else {"message": "Не найдены данные: проверьте колонку с идентификаторами образцов."})}
+
+    def import_package(self, project: str) -> dict:
+        package, folder, missing, sources, _, _ = self.inputs(project)
         if any(item["stage"] == "draft" for item in missing):
             return {"ok": False, "code": "incomplete_package", "missing_documents": missing}
         if len({assay.name for assay in package.assays.values()}) != len(package.assays):
-            raise ValueError("Имена анализов в манифесте должны быть уникальны.")
+            raise ValueError("Укажите разные названия для разных анализов.")
         if any(key != key.strip().lower() or not key for key in package.assays):
             raise ValueError("Ключи assays — непустые названия колонок в нижнем регистре.")
         hashes = {}
         drawings = {}
         files = {}
         total = 0
-        with TemporaryDirectory() as folder:
+        with TemporaryDirectory() as temporary_dir:
             for index, (name, source) in enumerate(sources.items()):
                 data = bounded_read(source)
                 total += len(data)
                 if total > MAX_PACKAGE:
                     raise ValueError("Пакет превышает 50 МиБ.")
                 hashes[name] = hashlib.sha256(data).hexdigest()
-                local = Path(folder) / f"source-{index}{source.suffix.lower()}"
+                local = Path(temporary_dir) / f"source-{index}{source.suffix.lower()}"
                 local.write_bytes(data)
                 files[name] = local
                 if name in package.filing.drawings:
@@ -158,8 +244,7 @@ class PatentPackages:
         missing.extend(diagnostics)
         if any(item["stage"] == "draft" for item in missing):
             return {"ok": False, "code": "unusable_sources", "missing_documents": missing}
-        manifest = path.relative_to(self.workspace.input_dir).as_posix()
-        snapshot = dict(package=package.model_dump(mode="json"), manifest=manifest, source_hashes=hashes,
+        snapshot = dict(package=package.model_dump(mode="json"), source_folder=folder.name, source_hashes=hashes,
                         compounds=compounds, records=records, protocols=protocols)
         version = digest(snapshot)
         if drawings:
@@ -310,7 +395,7 @@ class PatentPackages:
                 report = MarkushBuilder().build(number_compounds(records), output_dir=directory, render_png=True)
                 core = Path(report["core_png_path"]).read_bytes()
                 target = self.workspace.export_dir / project / version / "markush_core.svg"
-                with self.workspace.temporary_docx(target) as temporary:
+                with self.workspace.temporary_file(target) as temporary:
                     temporary.write_bytes(Path(report["core_svg_path"]).read_bytes())
         except (ValueError, TimeoutError, RuntimeError) as error:
             return {"ok": True, "variants": [exact], "warning": str(error)}
@@ -337,7 +422,7 @@ class PatentPackages:
         package = Package.model_validate(self.snapshot(project, version)["package"])
         for name, rule in rules.items():
             if name not in package.assays:
-                raise ValueError(f"Колонка не описана в манифесте: {name}.")
+                raise ValueError(f"Для столбца «{name}» не указан анализ.")
             rule.check_for(package.assays[name].unit)
         self.set_option(project, version, "activity", {name: rule.model_dump(mode="json") for name, rule in rules.items()})
         return {"ok": True, "rules": list(rules)}
@@ -433,7 +518,8 @@ class PatentPackages:
     def filing_documents(self, snapshot):
         package = Package.model_validate(snapshot["package"])
         root = self.workspace.input_dir
-        missing, _ = checklist(package, (root / snapshot["manifest"]).parent, root)
+        base = root / snapshot["source_folder"] if "source_folder" in snapshot else (root / snapshot["manifest"]).parent
+        missing, _ = checklist(package, base, base)
         return [entry for entry in missing if entry["stage"] == "filing"]
 
     def export(self, project, version, draft):
@@ -465,13 +551,14 @@ class PatentPackages:
                 figures[name] = path
             drawings = [self.assets(project, version) / f"drawing-{index}.png"
                         for index in range(1, len(package.filing.drawings) + 1)]
-            with self.workspace.temporary_docx(target) as temporary:
+            with self.workspace.temporary_file(target) as temporary:
                 export_docx({key: payload["sections"][key] for key in SECTIONS}, None, temporary, figures=figures,
                             title=package.title, pct_cover=cover, drawings=drawings)
         evidence = target.with_suffix(".evidence.json")
-        with self.workspace.temporary_docx(evidence) as temporary:
+        with self.workspace.temporary_file(evidence) as temporary:
             temporary.write_text(json.dumps(dict(project=project, version=version, draft=draft,
-                manifest=snapshot["manifest"], source_hashes=snapshot["source_hashes"], compounds=snapshot["compounds"],
+                source_folder=snapshot.get("source_folder", str(Path(snapshot.get("manifest", "")).parent)),
+                source_hashes=snapshot["source_hashes"], compounds=snapshot["compounds"],
                 records=payload["records"], protocols=snapshot["protocols"],
                 options={key: value if key != "markush" else value["comparison"]
                          for key, value in payload["options"].items()},

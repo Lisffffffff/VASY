@@ -5,5 +5,10 @@ input
 exports
 state
 .env
+.env.*
+.DS_Store
+.coverage*
+.pytest_cache
+markcode-mcp*.json
 
 output

@@ -1,1 +1,0 @@
-The readings in this demonstration are fictional inputs. They illustrate the representation of exact values, replicate values, and an upper limit in an experimental results table.
