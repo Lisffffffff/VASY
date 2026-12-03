@@ -99,8 +99,9 @@ server = PatentMCP(
                   "Не исправляйте исходные данные: отдельно помечайте расчёты и интерпретации. "
                   "Не ждите новых экспериментов: соберите черновик для ревью из доступных материалов, даже если "
                   "полный импорт не проходит. В таком случае покажите ограничения и статус предполагаемых структур. "
-                  "В каждом проекте сами предложите и подготовьте структурные формулы, схемы реакций или документированных этапов, "
-                  "варианты формулы притязаний и отдельный SDF при необходимости. При неполном импорте вызовите "
+                  "Спросите: «Нужно ли включить обобщённую химическую формулу Маркуша?» После импорта сохраните явный ответ "
+                  "через set_markush_preference. При ответе да вызовите compare_markush_variants, покажите схему и "
+                  "варианты и сохраните выбор пользователя. При ответе нет не формируйте Маркуш. При неполном импорте вызовите "
                   "build_patent_review_draft: передайте полные английские разделы, предполагаемые SMILES со ссылками "
                   "на источники и документированные схемы; при неизвестной структуре промежуточного продукта используйте подпись, "
                   "не придумывайте структуру. Проверьте, что рисунки встроены в DOCX, а не только перечислены. "
@@ -139,7 +140,7 @@ def respond(fn, *args):
 @server.tool()
 def start_patent(project: str | None = None) -> dict[str, Any]:
     """Показать нумерованный план, доступные проекты или файлы выбранного проекта и недостающие материалы."""
-    return respond(packages.start, project)
+    return {**respond(packages.start, project), "markush_question": MARKUSH_QUESTION}
 
 
 @server.tool()
@@ -226,16 +227,35 @@ def resolve_patent_record(project: str, version: str, record: str, compound: str
 
 
 @server.tool()
+def set_markush_preference(project: str, version: str, required: bool) -> dict[str, Any]:
+    """Сохранить явный ответ пользователя на вопрос о формуле Маркуша."""
+    return respond(packages.set_markush_preference, project, version, required)
+
+
+MARKUSH_QUESTION = "Нужно ли включить обобщённую химическую формулу Маркуша?"
+
+
+def with_markush_preference(fn, project, version, *args, require_formula=False):
+    required = packages.options(project, version).get("markush_required")
+    if required is None:
+        return {"ok": False, "code": "markush_preference_required", "question": MARKUSH_QUESTION,
+                "next_tool": "set_markush_preference"}
+    if require_formula and not required:
+        return {"ok": False, "code": "markush_not_requested", "next_tool": "build_patent_draft"}
+    return fn(project, version, *args)
+
+
+@server.tool()
 def compare_markush_variants(project: str, version: str) -> dict[str, Any]:
     """Сравнить Exact и доступные варианты Маркуша: покрытие, R-группы и наблюдавшиеся комбинации."""
-    return respond(packages.compare, project, version)
+    return respond(lambda: with_markush_preference(packages.compare, project, version, require_formula=True))
 
 
 @server.tool()
 def select_markush_variant(project: str, version: str, variant: Literal["Exact", "Narrow", "Medium", "Broad"],
                            reason: str) -> dict[str, Any]:
     """Зафиксировать выбранный пользователем объём, указав причину."""
-    return respond(packages.select, project, version, variant, reason)
+    return respond(lambda: with_markush_preference(packages.select, project, version, variant, reason, require_formula=True))
 
 
 @server.tool()
@@ -248,15 +268,21 @@ def set_activity_rules(project: str, version: str, rules: dict[str, ActivityRule
 def build_patent_draft(project: str, version: str, expert_claims: str | None = None,
                        schemes: list[ReviewScheme] = Field(default_factory=list, max_length=20)) -> dict[str, Any]:
     """Собрать ревизию английского черновика. Для Medium/Broad передать согласованный английский текст формулы."""
-    return respond(packages.build, project, version, expert_claims, schemes)
+    return respond(with_markush_preference, packages.build, project, version, expert_claims, schemes)
 
 
 @server.tool()
 def build_patent_review_draft(project: str, sections: dict[str, str],
                               structures: list[ReviewStructure] = Field(default_factory=list, max_length=100),
-                              schemes: list[ReviewScheme] = Field(default_factory=list, max_length=20)) -> dict[str, Any]:
+                              schemes: list[ReviewScheme] = Field(default_factory=list, max_length=20),
+                              markush_required: bool | None = None) -> dict[str, Any]:
     """Собрать предварительный DOCX-черновик при неполном импорте. Передайте все английские разделы кроме claims, предполагаемые структуры и документированные схемы со ссылками на файлы проекта."""
-    return respond(packages.build_review, project, sections, structures, schemes)
+    if markush_required is None:
+        return {"ok": False, "code": "markush_preference_required", "question": MARKUSH_QUESTION}
+    result = respond(packages.build_review, project, sections, structures, schemes)
+    if result.get("ok") and markush_required:
+        result["markush_warning"] = "Маркуш не включён в предварительный черновик: сначала подтвердите структуры и выполните полный импорт."
+    return result
 
 
 @server.tool()

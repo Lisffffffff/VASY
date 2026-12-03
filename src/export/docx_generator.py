@@ -140,14 +140,14 @@ def _example_table(document, lines: list[str], *, pct: bool = False) -> None:
         edge.set(qn("w:sz"), "6")
         edge.set(qn("w:color"), "000000")
         borders.append(edge)
-    table._tbl.tblPr.append(borders)
+    table._tbl.tblPr.insert_element_before(borders, "w:shd", "w:tblLayout", "w:tblCellMar", "w:tblLook")
     margins = OxmlElement("w:tblCellMar")
-    for side in ("top", "bottom", "left", "right"):
+    for side in ("top", "start", "bottom", "end"):
         margin = OxmlElement(f"w:{side}")
         margin.set(qn("w:w"), "40" if side in {"top", "bottom"} else "65")
         margin.set(qn("w:type"), "dxa")
         margins.append(margin)
-    table._tbl.tblPr.append(margins)
+    table._tbl.tblPr.insert_element_before(margins, "w:tblLook")
     for index, (row, content) in enumerate(zip(table.rows, rows)):
         properties = row._tr.get_or_add_trPr()
         properties.append(OxmlElement("w:cantSplit"))
@@ -343,7 +343,33 @@ def export_docx(sections: dict[str, str], formula: Path | None, output: Path, *,
         prefix = f"[{next(paragraph_numbers):04d}] " if number_prose_only else ""
         document.add_paragraph(prefix + _FORMATTING_NOTE)
     output.parent.mkdir(parents=True, exist_ok=True)
-    document.save(output)
+    # python-docx emits OOXML Transitional. Check the package before publishing it.
+    from io import BytesIO
+    from xml.etree import ElementTree
+    from zipfile import ZipFile
+
+    buffer = BytesIO()
+    document.save(buffer)
+    with ZipFile(buffer) as package:
+        parts = set(package.namelist())
+        required = {"[Content_Types].xml", "_rels/.rels", "word/document.xml"}
+        if not required <= parts or package.testzip() is not None:
+            raise ValueError("Invalid ISO/IEC 29500 OOXML package.")
+        xml = {name: ElementTree.fromstring(package.read(name)) for name in parts
+               if name.endswith((".xml", ".rels"))}
+        if xml["word/document.xml"].tag != "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}document":
+            raise ValueError("Expected an OOXML Transitional WordprocessingML document.")
+    import os
+    import subprocess
+
+    data = buffer.getvalue()
+    if validator := os.environ.get("PATENT_OOXML_VALIDATOR"):
+        result = subprocess.run(["/usr/share/dotnet/dotnet", validator], input=data,
+                                capture_output=True, timeout=60, check=False)
+        if result.returncode:
+            details = result.stderr.decode("utf-8", errors="replace").strip()
+            raise ValueError(f"OOXML validation failed: {details[:4000]}")
+    output.write_bytes(data)
 
 
 def main() -> None:

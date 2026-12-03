@@ -581,7 +581,18 @@ class PatentPackages:
         with self.workspace.connect() as db:
             db.execute("INSERT OR REPLACE INTO patent_options VALUES (?, ?, ?, ?)", (project, version, name, encode(value)))
 
+    def set_markush_preference(self, project, version, required):
+        self.snapshot(project, version)
+        with self.workspace.connect() as db:
+            db.execute("INSERT OR REPLACE INTO patent_options VALUES (?, ?, ?, ?)",
+                       (project, version, "markush_required", encode(required)))
+            db.execute("DELETE FROM patent_options WHERE project=? AND version=? AND name='scope'", (project, version))
+        return {"ok": True, "required": required,
+                "next_tool": "compare_markush_variants" if required else "build_patent_draft"}
+
     def select(self, project, version, variant, reason):
+        if variant == "Exact" and self.options(project, version).get("markush_required") is True:
+            raise ValueError("Exact — перечень структур без Маркуша. Выберите вариант с формулой или измените ответ.")
         if not reason.strip() or len(reason) > 1000:
             raise ValueError("Укажите основание выбора объёма притязаний (до 1000 символов).")
         if variant not in {item["scope_level"] for item in self.compare(project, version)["variants"]}:
@@ -619,6 +630,9 @@ class PatentPackages:
         package = Package.model_validate(snapshot["package"])
         options = self.options(project, version)
         scope = options.get("scope")
+        if options.get("markush_required") is False:
+            options.pop("markush", None)
+            scope = options["scope"] = dict(variant="Exact", reason="Пользователь не запросил формулу Маркуша.")
         if not scope:
             return {"ok": False, "code": "scope_not_selected", "next_tool": "select_markush_variant"}
         if scope["variant"] in {"Medium", "Broad"} and not (expert_claims and expert_claims.strip()):
@@ -780,11 +794,16 @@ class PatentPackages:
                 result["errors"].append(f"Лист чертежей {index} отсутствует или изменён.")
         result["missing_documents"] = snapshot["missing_documents"] if provisional else self.filing_documents(snapshot)
         result["provisional"] = provisional
+        result["profile"] = "WIPO PCT draft"
+        result["docx_profile"] = "ISO/IEC 29500 OOXML Transitional"
         for index, _ in enumerate(filing_drawings, 1):
             description = payload["sections"].get("detailed_description", "")
             if not re.search(rf"\bFig\.\s+{index}\b", description, re.I):
                 result["errors"].append(f"В описании нет ссылки на Fig. {index}.")
         result["ok"] = not result["errors"]
+        result["filing_precheck_passed"] = bool(
+            result["ok"] and not provisional and not result["missing_documents"])
+        result["filing_review_required"] = True
         return result
 
     def filing_documents(self, snapshot):
